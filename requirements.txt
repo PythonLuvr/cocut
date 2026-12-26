@@ -1,0 +1,11 @@
+# Core desktop wrapper (optional — runs in any browser without it)
+pywebview>=5.0
+
+# Optional AI & pro media features
+numpy>=1.26
+scipy>=1.11
+Pillow>=10.0
+soundfile>=0.12
+faster-whisper>=1.0
+opencv-python>=4.9
+rembg>=2.0

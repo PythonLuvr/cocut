@@ -1,0 +1,31 @@
+# Local user projects, media caches, and machine-specific config
+projects/
+cache/
+pinned_folders.json
+brand_assets/
+KickMeEditor.ico
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Logs & OS junk
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Large media / exports
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.avi
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.tmp

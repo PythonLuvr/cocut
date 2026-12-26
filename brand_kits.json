@@ -1,0 +1,60 @@
+[
+  {
+    "id": "fanward_default",
+    "name": "Fanward Default",
+    "primary": "#00c1cd",
+    "secondary": "#111114",
+    "text": "#f1f1f4",
+    "accent": "#00c1cd",
+    "font": "Inter, Segoe UI, sans-serif",
+    "logo_src": "",
+    "watermark": {
+      "position": "top-right",
+      "opacity": 0.72,
+      "scale": 0.14,
+      "margin": 28
+    },
+    "caption_style": {
+      "font": "Inter, Segoe UI, sans-serif",
+      "font_size": 46,
+      "color": "#f1f1f4",
+      "highlight_color": "#00c1cd",
+      "outline_color": "#111114",
+      "bg_color": "#111114",
+      "bg_opacity": 0.65,
+      "bold": true,
+      "uppercase": false,
+      "position": "bottom"
+    },
+    "builtin": true
+  },
+  {
+    "id": "creator_clean",
+    "name": "Creator Clean",
+    "primary": "#f59e0b",
+    "secondary": "#18181b",
+    "text": "#ffffff",
+    "accent": "#fbbf24",
+    "font": "Inter, Segoe UI, sans-serif",
+    "logo_src": "",
+    "watermark": {
+      "position": "bottom-right",
+      "opacity": 0.68,
+      "scale": 0.12,
+      "margin": 24
+    },
+    "caption_style": {
+      "font": "Inter, Segoe UI, sans-serif",
+      "font_size": 48,
+      "color": "#ffffff",
+      "highlight_color": "#f59e0b",
+      "outline_color": "#18181b",
+      "bg_color": "#18181b",
+      "bg_opacity": 0.55,
+      "bold": true,
+      "uppercase": false,
+      "position": "bottom"
+    },
+    "builtin": true
+  }
+]

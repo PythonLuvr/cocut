@@ -1,0 +1,640 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CoCut</title>
+  <link rel="icon" type="image/png" href="icon.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'" />
+  <link rel="stylesheet" href="styles.css" onerror="if(!this.dataset.retry){this.dataset.retry='1';this.href='styles.css?r='+Date.now();}" />
+  <script>
+    window.addEventListener('DOMContentLoaded', () => {
+      setTimeout(() => {
+        const hasCss = getComputedStyle(document.documentElement).getPropertyValue('--accent').trim().length > 0;
+        const hasApp = !!(window.EditorState && window.PreviewEngine);
+        if ((!hasCss || !hasApp) && !sessionStorage.getItem('cocut_selfheal')) {
+          sessionStorage.setItem('cocut_selfheal', '1');
+          location.reload();
+        } else if (hasCss && hasApp) {
+          sessionStorage.removeItem('cocut_selfheal');
+        }
+      }, 600);
+    });
+  </script>
+</head>
+<body>
+  <div class="app">
+    <!-- CapCut-style ultra-slim top bar -->
+    <header class="topbar">
+      <div class="tb-left">
+        <span class="brand-mark" title="CoCut — Human + AI Video Editor">
+          <svg width="20" height="16" viewBox="0 0 24 20" fill="none">
+            <path d="M5 3h5.2v2.8H6.2v8.4h4V17H5a3.2 3.2 0 01-3.2-3.2V6.2A3.2 3.2 0 015 3z" fill="#00c1cd"/>
+            <path d="M19 4.5h-5.2v2.8h4v5.4h-4v2.8H19a3.2 3.2 0 003.2-3.2V7.7A3.2 3.2 0 0019 4.5z" fill="#f1f1f4" fill-opacity="0.88"/>
+            <rect x="11.3" y="2.2" width="1.4" height="15.6" rx="0.7" fill="#00c1cd"/>
+          </svg>
+        </span>
+        <div class="menu-wrap">
+          <button id="btn-menu" class="menu-btn" type="button">Menu <span class="chev">▾</span></button>
+          <div id="app-menu" class="ctx-menu" style="display:none">
+            <button class="ctx-item" id="menu-projects-dash" type="button">Projects Dashboard…</button>
+            <button class="ctx-item" id="menu-new-proj" type="button">New project…</button>
+            <button class="ctx-item" id="menu-brand-kits" type="button">Brand Kits…</button>
+            <button class="ctx-item" id="menu-render-queue" type="button">Render Queue…</button>
+            <button class="ctx-item" id="menu-refresh" type="button">Refresh media folders</button>
+            <button class="ctx-item" id="menu-reload-ui" type="button">Reload editor UI</button>
+            <div class="ctx-sep"></div>
+            <div class="ctx-head">Projects</div>
+            <div id="menu-proj-list"></div>
+          </div>
+        </div>
+        <span class="saved-ind" id="sync-wrap" title="Live synced with project.json">
+          <span class="dot ok" id="sync-pill"></span>
+          <span id="saved-time">Saved</span>
+        </span>
+        <button id="btn-history" class="hist-btn" type="button" title="Checkpoints & branches">History</button>
+      </div>
+      <div class="tb-center">
+        <select id="project-picker" class="proj-title-sel" title="Switch project"></select>
+      </div>
+      <div class="tb-right">
+        <button id="btn-shortcuts" class="icon-btn" type="button" title="Keyboard shortcuts (?)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>
+        </button>
+        <button id="btn-export-open" class="btn-export" type="button">Export</button>
+      </div>
+    </header>
+
+    <!-- Floating rounded 3-panel workbench with dark draggable gutters -->
+    <main class="workbench">
+      <!-- Left Panel: CapCut icon-over-label tabs + vertical category rail + folders -->
+      <aside class="panel side left">
+        <div class="icon-tabs">
+          <button class="itab active" data-left-tab="media" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M10 9.5l5 2.5-5 2.5v-5z"/></svg>
+            <span>Media</span>
+          </button>
+          <button class="itab" data-left-tab="library" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+            <span>Audio</span>
+          </button>
+          <button class="itab" data-left-tab="transcript" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M12 6v13M8 19h8"/></svg>
+            <span>Text</span>
+          </button>
+          <button class="itab" data-left-tab="graphics" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="10" height="10" rx="2"/><circle cx="16.5" cy="15.5" r="4.5"/><path d="M17 4l3 3-3 3"/></svg>
+            <span>Graphics</span>
+          </button>
+          <button class="itab" data-left-tab="effects" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"/><path d="M19 16l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2z"/></svg>
+            <span>Effects</span>
+          </button>
+          <button class="itab" data-left-tab="transitions" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="7.5" height="12" rx="1.5"/><rect x="13.5" y="6" width="7.5" height="12" rx="1.5"/><path d="M10.5 12h3"/></svg>
+            <span>Trans.</span>
+          </button>
+          <button class="itab" data-left-tab="filters" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="9.5" cy="10" r="4.5"/><circle cx="14.5" cy="14" r="4.5"/></svg>
+            <span>Filters</span>
+          </button>
+          <button class="itab" data-left-tab="captions" type="button">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 11h4M13 11h4M7 15h6M15 15h2"/></svg>
+            <span>Captions</span>
+          </button>
+        </div>
+
+        <!-- Media Tab -->
+        <div id="left-media" class="tab-body active">
+          <div class="split-inner">
+            <nav class="cat-rail" id="media-rail">
+              <button class="rail-item active" data-filter="all" type="button">All</button>
+            </nav>
+            <div class="cat-main">
+              <div class="search-row">
+                <button id="btn-media-back" class="icon-btn sm" type="button" title="Back to folders" style="display:none">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+                </button>
+                <input id="media-search" type="text" placeholder="Search media" />
+                <button id="btn-import-media" class="icon-btn sm" type="button" title="Import media (Ctrl+I)">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+                </button>
+                <button id="btn-refresh-catalog" class="icon-btn sm" type="button" title="Refresh folders">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                </button>
+                <input id="file-import-input" type="file" multiple accept="video/*,image/*,audio/*" style="display:none" />
+              </div>
+              <div class="media-meta-row">
+                <select id="media-sort" class="aspect-sel" title="Sort media">
+                  <option value="name">Name</option>
+                  <option value="size">Size</option>
+                  <option value="kind">Type</option>
+                </select>
+                <button id="btn-media-view" class="pill" type="button" title="Toggle Grid / List view">List</button>
+              </div>
+              <div id="media-list" class="media-grid"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Audio / Library Tab -->
+        <div id="left-library" class="tab-body">
+          <div class="split-inner">
+            <nav class="cat-rail" id="audio-rail">
+              <button class="rail-item active" data-lib="music" type="button">Music</button>
+              <button class="rail-item" data-lib="sfx" type="button">SFX</button>
+              <button class="rail-item" data-lib="memes" id="audio-rail-clips" type="button" style="display:none">Clips &amp; B-Roll</button>
+            </nav>
+            <div class="cat-main">
+              <div class="search-row">
+                <input id="lib-search" type="text" placeholder="Search audio" />
+              </div>
+              <div id="lib-moods" class="filter-row nowrap"></div>
+              <div id="lib-list" class="lib-list"></div>
+              <div class="add-audio-row">
+                <input id="custom-music-path" type="text" placeholder="Paste file path…" />
+                <button id="btn-add-music" class="btn-soft" type="button">Add</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Text / Transcript Tab -->
+        <div id="left-transcript" class="tab-body">
+          <div class="search-row tr-toolbar" style="padding:10px 10px 6px">
+            <input id="transcript-search" type="text" placeholder="Search script" />
+            <button id="btn-filter-fillers" class="pill" type="button" title="Show only lines with filler words (um, uh, like, you know)">Fillers</button>
+            <button id="btn-cut-fillers" class="pill" type="button" title="Cut all detected filler lines from voiceover">Cut Fillers</button>
+            <button id="btn-add-text-overlay" class="btn-cyan-soft" type="button" title="Add on-screen text">+ Text</button>
+          </div>
+          <div id="transcript-list" class="transcript-list"></div>
+        </div>
+
+        <!-- Graphics Tab -->
+        <div id="left-graphics" class="tab-body left-pane">
+          <div id="graphics-panel" class="pane cap-pane-flush"></div>
+        </div>
+
+        <!-- Effects Tab -->
+        <div id="left-effects" class="tab-body">
+          <div class="media-grid-subhead" style="padding:10px 10px 4px">Video Effects</div>
+          <div id="effects-target-hint" style="padding:0 10px 6px;font-size:10px;color:var(--ink-3)">Applies to selected shot(s) or shot at playhead</div>
+          <div id="effects-grid" class="media-grid"></div>
+        </div>
+
+        <!-- Transitions Tab -->
+        <div id="left-transitions" class="tab-body">
+          <div class="media-grid-subhead" style="padding:10px 10px 4px">Transitions</div>
+          <div id="transitions-target-hint" style="padding:0 10px 6px;font-size:10px;color:var(--ink-3)">Applies to selected shot(s) or shot at playhead</div>
+          <div id="transitions-grid" class="media-grid"></div>
+        </div>
+
+        <!-- Filters Tab -->
+        <div id="left-filters" class="tab-body">
+          <div class="media-grid-subhead" style="padding:10px 10px 4px">Color Filters</div>
+          <div id="filters-target-hint" style="padding:0 10px 6px;font-size:10px;color:var(--ink-3)">Applies to selected shot(s) or shot at playhead</div>
+          <div id="filters-grid" class="media-grid"></div>
+        </div>
+
+        <!-- Captions Tab -->
+        <div id="left-captions" class="tab-body">
+          <div style="padding:10px;display:flex;flex-direction:column;gap:7px;border-bottom:1px solid var(--line)">
+            <button id="btn-auto-captions" class="btn-export" type="button" style="width:100%;padding:7px 10px">Auto-Generate Captions from Script</button>
+            <div class="cap-tools-row">
+              <select id="cap-whisper-model" class="clean-sel cap-whisper-sel" title="Whisper model size">
+                <option value="tiny">tiny</option>
+                <option value="base" selected>base</option>
+                <option value="small">small</option>
+              </select>
+              <button id="btn-cap-whisper" class="btn-cyan-soft cap-tool-btn" type="button" title="Transcribe voiceover using Whisper">Transcribe</button>
+              <button id="btn-cap-align" class="btn-soft cap-tool-btn" type="button" title="Align word-level karaoke timestamps">Align Karaoke</button>
+            </div>
+            <div class="cap-tools-row two">
+              <button id="btn-cap-import-srt" class="btn-soft cap-tool-btn" type="button" title="Import captions from .SRT file">Import .SRT</button>
+              <input id="cap-srt-file-input" type="file" accept=".srt,text/plain" style="display:none" />
+              <button id="btn-cap-export-srt" class="btn-soft cap-tool-btn" type="button" title="Export captions as .SRT file">Export .SRT</button>
+            </div>
+            <div id="cap-progress-wrap" class="cap-progress-wrap" style="display:none">
+              <div class="pbar"><div id="cap-progress-fill" class="pfill"></div></div>
+              <div id="cap-progress-msg" class="pmsg">Working…</div>
+            </div>
+            <div>
+              <div style="font-size:10px;font-weight:600;letter-spacing:0.04em;text-transform:uppercase;color:var(--ink-3);margin-bottom:5px">Style Preset</div>
+              <div id="cap-style-btns" style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px">
+                <button class="btn-soft" type="button" data-cap-style="minimal" style="font-size:10.5px;padding:5px 6px">Minimal</button>
+                <button class="btn-soft" type="button" data-cap-style="bold_pop" style="font-size:10.5px;padding:5px 6px">Bold Pop</button>
+                <button class="btn-soft" type="button" data-cap-style="boxed_sub" style="font-size:10.5px;padding:5px 6px">Boxed Sub</button>
+                <button class="btn-soft" type="button" data-cap-style="karaoke_teal" style="font-size:10.5px;padding:5px 6px">Karaoke Cyan</button>
+              </div>
+            </div>
+            <label class="m-check" style="font-size:10.5px">
+              <input id="cap-karaoke" type="checkbox" />
+              <span>Karaoke (word-by-word)</span>
+            </label>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <span id="captions-status" style="font-size:10.5px;color:var(--muted)">0 captions</span>
+              <button id="btn-clear-captions" class="btn-danger" type="button" style="padding:4px 8px;font-size:10.5px">Clear Generated</button>
+            </div>
+          </div>
+          <div id="captions-list" class="transcript-list" style="padding-top:6px"></div>
+        </div>
+      </aside>
+
+      <div id="split-left" class="splitter splitter-v" title="Drag to resize (double-click to reset)"></div>
+
+      <!-- Center Player Panel -->
+      <section class="panel stage">
+        <div class="stage-hdr">
+          <span id="player-hdr-title" class="stage-hdr-title">Player</span>
+        </div>
+        <div class="stage-canvas">
+          <div id="preview-stage" class="player">
+            <video id="vid-a" class="layer" muted playsinline preload="auto"></video>
+            <video id="vid-b" class="layer" muted playsinline preload="auto" style="display:none"></video>
+            <video id="vid-ins" class="layer" playsinline preload="auto" style="display:none;z-index:5"></video>
+            <img id="img-stage" class="layer photo" alt="" style="display:none" />
+            <div id="fade-curtain" class="fade-curtain"></div>
+            <div id="safe-zones-layer" class="safe-zones" style="display:none">
+              <div class="sz-action"></div>
+              <div class="sz-title"></div>
+              <div class="sz-vertical"></div>
+            </div>
+            <div id="text-overlay-layer" class="text-overlay-layer"></div>
+            <video id="vid-pip" class="pip-video" muted playsinline preload="auto" style="display:none"></video>
+            <div id="pip-handle" class="pip-handle" style="display:none">
+              <span class="pip-resize" data-corner="nw"></span>
+              <span class="pip-resize" data-corner="ne"></span>
+              <span class="pip-resize" data-corner="sw"></span>
+              <span class="pip-resize" data-corner="se"></span>
+            </div>
+            <div id="stage-badge" class="stage-badge" style="display:none"></div>
+          </div>
+          <div id="vu-meter-dock" class="vu-dock"></div>
+        </div>
+
+        <div class="transport">
+          <div class="tc-wrap">
+            <span id="timecode-cur" class="tc-cur">00:00:00:00</span>
+            <span class="tc-sep">/</span>
+            <span id="timecode-tot" class="tc-tot">00:00:00:00</span>
+          </div>
+          <div class="transport-center">
+            <button id="btn-prev-cut" class="t-icon" type="button" title="Jump to previous clip edge (↑)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M6 5v14"/><polygon points="18 5 9 12 18 19 18 5" fill="currentColor" stroke="none"/></svg>
+            </button>
+            <button id="btn-play" class="t-play" type="button" title="Play / Pause (Space)">
+              <svg id="play-ico" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.5v13l11-6.5L8 5.5z"/></svg>
+            </button>
+            <button id="btn-next-cut" class="t-icon" type="button" title="Jump to next clip edge (↓)">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M18 5v14"/><polygon points="6 5 15 12 6 19 6 5" fill="currentColor" stroke="none"/></svg>
+            </button>
+            <span id="shuttle-badge" class="shuttle-badge" style="display:none"></span>
+          </div>
+          <div class="transport-right">
+            <button id="btn-proxy" class="pill" type="button" title="Toggle preview quality: crisp local 720p All-Intra proxy vs Full native source">720p</button>
+            <select id="sel-aspect" class="aspect-sel" title="Project aspect ratio">
+              <option value="16:9">16:9</option>
+              <option value="9:16">9:16</option>
+              <option value="1:1">1:1</option>
+              <option value="4:5">4:5</option>
+            </select>
+            <button id="btn-safe-zones" class="t-icon" type="button" title="Toggle safe zones overlay">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="1.5"/><rect x="7" y="7" width="10" height="10" stroke-dasharray="2 2"/></svg>
+            </button>
+            <button id="btn-scopes" class="t-icon" type="button" title="Toggle video scopes (Waveform / Histogram / Parade)">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M5.5 14l2.5-3 3 4 3-6 2.5 5 2-2"/></svg>
+            </button>
+            <button id="btn-vu-meter" class="t-icon" type="button" title="Toggle stereo VU / Peak meter">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M7 19v-7M12 19V6M17 19v-10"/><path d="M5 19h14"/></svg>
+            </button>
+            <button id="btn-export-still" class="t-icon" type="button" title="Save still frame at playhead">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 01-2 2H3a2 2 0 01-2-2V8a2 2 0 012-2h4l2-3h6l2 3h4a2 2 0 012 2z"/><circle cx="12" cy="13" r="4"/></svg>
+            </button>
+            <button id="btn-vol-meter-toggle" class="t-icon" type="button" title="Mute / Unmute">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 010 7"/></svg>
+            </button>
+            <button id="btn-fullscreen" class="t-icon" type="button" title="Fullscreen preview">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <div id="split-right" class="splitter splitter-v" title="Drag to resize (double-click to reset)"></div>
+
+      <!-- Right Panel: Details / Mixer / AI Notes -->
+      <aside class="panel side right">
+        <div class="seg-tabs">
+          <button class="seg active" data-right-tab="inspector" id="right-tab-lbl" type="button">Details</button>
+          <button class="seg" data-right-tab="mixer" type="button">Mixer</button>
+          <button class="seg seg-ainotes" id="btn-right-ai-notes" data-right-tab="ainotes" type="button">
+            <span>AI Notes</span>
+            <span id="ainotes-badge" class="ainotes-badge" style="display:none">0</span>
+          </button>
+        </div>
+        <div id="right-inspector" class="tab-body active">
+          <div id="inspector-content" class="pane"></div>
+        </div>
+        <div id="right-mixer" class="tab-body">
+          <div id="mixer-content" class="pane"></div>
+        </div>
+        <div id="right-ainotes" class="tab-body">
+          <div id="ainotes-content" class="pane"></div>
+        </div>
+      </aside>
+    </main>
+
+    <div id="split-timeline" class="splitter splitter-h" title="Drag to resize timeline (double-click to reset)"></div>
+
+    <!-- Bottom Timeline -->
+    <section class="panel timeline" id="timeline-dropzone">
+      <div class="tl-bar">
+        <div class="tl-tools">
+          <button id="btn-add-lane" class="icon-btn" type="button" title="Add overlay video/text lane">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+          <button id="btn-add-audio-lane" class="icon-btn" type="button" title="Add audio sub-lane">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17V6l9-2v11"/><circle cx="6.5" cy="17" r="2.5"/><path d="M19 16v5M16.5 18.5h5"/></svg>
+          </button>
+          <span class="sep"></span>
+          <button id="btn-tool-select" class="icon-btn active" type="button" title="Select mode (A)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3l7 18 2.5-7L21 11.5 4 3z"/></svg>
+          </button>
+          <button id="btn-tool-blade" class="icon-btn" type="button" title="Blade / Split mode (B)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/></svg>
+          </button>
+          <span class="sep"></span>
+          <button id="btn-undo" class="icon-btn" type="button" title="Undo (Ctrl+Z)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 00-4-4H4"/></svg>
+          </button>
+          <button id="btn-redo" class="icon-btn" type="button" title="Redo (Ctrl+Shift+Z)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M15 14l5-5-5-5"/><path d="M4 20v-7a4 4 0 014-4h12"/></svg>
+          </button>
+          <span class="sep"></span>
+          <button id="btn-split" class="icon-btn" type="button" title="Split at playhead (S / Ctrl+B)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="M4 7h4v10H4M20 7h-4v10h4"/></svg>
+          </button>
+          <button id="btn-trim-left" class="icon-btn" type="button" title="Ripple trim left of playhead (Q)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4v16M4 12h7M7 9l-3 3 3 3"/><rect x="14" y="6" width="6" height="12" rx="1"/></svg>
+          </button>
+          <button id="btn-trim-right" class="icon-btn" type="button" title="Ripple trim right of playhead (W)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M13 4v16M13 12h7M17 9l3 3-3 3"/><rect x="4" y="6" width="6" height="12" rx="1"/></svg>
+          </button>
+          <button id="btn-delete" class="icon-btn" type="button" title="Delete (Del) · Ripple (Shift+Del)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
+          </button>
+          <span class="sep"></span>
+          <button id="btn-freeze" class="icon-btn" type="button" title="Freeze frame at playhead (2s still)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M4.93 6.93l14.14 10.14M19.07 6.93L4.93 17.07M12 5l2.5-2M12 5L9.5 3M12 19l2.5 2M12 19l-2.5 2"/></svg>
+          </button>
+          <button id="btn-reverse" class="icon-btn" type="button" title="Toggle reverse playback on selected shot">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6v12l-7-6 7-6z"/><path d="M10 6v12l-6-6 6-6z"/></svg>
+          </button>
+          <span class="sep"></span>
+          <button id="btn-add-marker" class="icon-btn" type="button" title="Leave AI note on selected clip(s) or playhead (M)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h14v12l-7 4-7-4V4z"/></svg>
+          </button>
+          <button id="btn-find-pauses" class="icon-btn" type="button" title="Find dead-air pauses in Voiceover">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5v14M15 5v14"/><path d="M3 12h2M19 12h2"/></svg>
+          </button>
+          <button id="btn-notes-chip" class="notes-chip" type="button" style="display:none" title="View open AI notes">Notes · 0</button>
+          <button id="btn-proposals-chip" class="prop-chip" type="button" style="display:none" title="Review AI proposed edits">AI · 0</button>
+        </div>
+        <div class="tl-zoom">
+          <button id="btn-follow" class="follow-pill" type="button" style="display:none" title="Re-enable auto-scroll">Follow</button>
+          <button id="btn-magnet" class="icon-btn active" type="button" title="Main Track Magnet (P)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h16M8 8l-4 4 4 4M16 8l4 4-4 4"/></svg>
+          </button>
+          <button id="btn-snap" class="icon-btn active" type="button" title="Auto Snapping (N) · Hold Alt to bypass">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3v7a6 6 0 0012 0V3M6 7h4M14 7h4"/></svg>
+          </button>
+          <button id="btn-linkage" class="icon-btn active" type="button" title="Link overlays to Main Track cuts (~)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 007.07 0l2.83-2.83a5 5 0 00-7.07-7.07L11 4.93"/><path d="M14 11a5 5 0 00-7.07 0L4.1 13.83a5 5 0 007.07 7.07L13 19.07"/></svg>
+          </button>
+          <button id="btn-axis" class="icon-btn" type="button" title="Preview hover-scrub axis">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M5 12h14"/><circle cx="12" cy="12" r="2.5"/></svg>
+          </button>
+          <button id="btn-grid-snap" class="icon-btn" type="button" title="Grid lock (Off → 1s → 0.5s)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h18M3 15h18M9 3v18M15 3v18"/></svg>
+          </button>
+          <span class="sep"></span>
+          <span class="z-lbl">−</span>
+          <input id="tl-zoom" type="range" min="1" max="240" value="14" step="1" />
+          <span class="z-lbl">+</span>
+          <button id="btn-fit-zoom" class="pill" type="button" title="Zoom to fit (Shift+Z)">Fit</button>
+        </div>
+      </div>
+
+      <div class="tl-body">
+        <div id="dyn-labels" class="track-labels"></div>
+        <div id="timeline-scroll" class="tl-scroll">
+          <div id="timeline-inner" class="tl-inner">
+            <canvas id="ruler-canvas" class="ruler" height="24"></canvas>
+            <div id="markers-layer" class="markers-layer"></div>
+            <div id="guides-layer" class="guides"></div>
+            <div id="snap-line" class="snap-line" style="display:none"></div>
+            <div id="hover-axis" class="hover-axis" style="display:none"></div>
+            <div id="marquee-box" class="marquee-box" style="display:none"></div>
+            <div id="dyn-lanes" class="dyn-lanes"></div>
+            <div id="playhead" class="playhead"><div class="ph-head"></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Export Modal -->
+  <div id="export-modal" class="modal-bg" style="display:none">
+    <div class="modal">
+      <div class="modal-top"><span>Export</span><button id="btn-export-close" class="icon-btn" type="button">✕</button></div>
+      <div class="modal-content">
+        <label class="m-field"><span>Platform Preset</span>
+          <select id="exp-preset" class="clean-sel">
+            <option value="youtube_1080">YouTube 1080p (16:9 · 1920×1080)</option>
+            <option value="youtube_4k">YouTube 4K (16:9 · 3840×2160)</option>
+            <option value="reels_916">Reels / TikTok / Shorts (9:16 · 1080×1920)</option>
+            <option value="square_11">LinkedIn / IG Square (1:1 · 1080×1080)</option>
+            <option value="portrait_45">IG Portrait (4:5 · 1080×1350)</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <div class="np-grid-2">
+          <label class="m-field"><span>Format</span>
+            <select id="exp-format" class="clean-sel">
+              <option value="mp4">MP4 Video</option>
+              <option value="mp3">MP3 Audio (320k)</option>
+              <option value="wav">WAV Audio (48kHz PCM)</option>
+            </select>
+          </label>
+          <label class="m-field" id="exp-codec-wrap"><span>Codec</span>
+            <select id="exp-codec" class="clean-sel">
+              <option value="auto">H.264 Auto (NVENC/CPU)</option>
+              <option value="cpu">H.264 CPU</option>
+            </select>
+          </label>
+        </div>
+        <div class="np-grid-2" id="exp-vid-opts">
+          <label class="m-field"><span>FPS</span>
+            <select id="exp-fps" class="clean-sel">
+              <option value="24">24 fps</option>
+              <option value="30">30 fps</option>
+              <option value="60" selected>60 fps</option>
+            </select>
+          </label>
+          <label class="m-field"><span>Quality</span>
+            <select id="exp-quality" class="clean-sel">
+              <option value="draft">Draft</option>
+              <option value="standard" selected>Standard</option>
+              <option value="high">High</option>
+            </select>
+          </label>
+        </div>
+        <label class="m-field"><span>Save to</span><input id="exp-out-path" type="text" /></label>
+        <label class="m-check"><input id="exp-loudnorm" type="checkbox" checked /><span>Normalize loudness (-14 LUFS)</span></label>
+        <div id="export-progress-wrap" style="display:none">
+          <div class="pbar"><div id="export-progress-fill" class="pfill"></div></div>
+          <div id="export-progress-msg" class="pmsg">Starting…</div>
+        </div>
+      </div>
+      <div class="modal-bot">
+        <button id="btn-export-capcut" class="btn-soft" type="button" title="Export unencrypted CapCut draft_content.json bundle">CapCut Draft</button>
+        <button id="btn-export-queue" class="btn-soft" type="button" title="Open multi-aspect batch render queue">Batch Queue</button>
+        <button id="btn-export-cancel" class="btn-soft" type="button">Cancel</button>
+        <button id="btn-export-start" class="btn-export" type="button">Export</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Project Modal -->
+  <div id="newproj-modal" class="modal-bg" style="display:none">
+    <div class="modal">
+      <div class="modal-top"><span>New Project</span><button id="btn-np-close" class="icon-btn" type="button">✕</button></div>
+      <div class="modal-content">
+        <div class="np-grid-2">
+          <label class="m-field"><span>Project ID</span><input id="np-id" type="text" placeholder="my-fanward-project" /></label>
+          <label class="m-field"><span>Client / Brand</span><input id="np-client" type="text" placeholder="Optional client" /></label>
+        </div>
+        <label class="m-field"><span>Title</span><input id="np-title" type="text" placeholder="My Project Title" /></label>
+        <div class="np-grid-2">
+          <label class="m-field"><span>Aspect / Resolution</span>
+            <select id="np-aspect" class="clean-sel">
+              <option value="16:9_1080">16:9 · 1080p</option>
+              <option value="16:9_4k">16:9 · 4K</option>
+              <option value="9:16_1080">9:16 · Reels/Shorts</option>
+              <option value="1:1_1080">1:1 · Square</option>
+              <option value="4:5_1080">4:5 · Portrait</option>
+            </select>
+          </label>
+          <label class="m-field"><span>FPS</span>
+            <select id="np-fps" class="clean-sel">
+              <option value="24">24 fps</option>
+              <option value="30" selected>30 fps</option>
+              <option value="60">60 fps</option>
+            </select>
+          </label>
+        </div>
+        <label class="m-field"><span>Footage Folder</span><input id="np-media" type="text" placeholder="Folder path to footage" /></label>
+        <label class="m-field"><span>Secondary Video (optional)</span><input id="np-cam" type="text" placeholder="Optional secondary video" /></label>
+        <label class="m-check"><input id="np-no-vo" type="checkbox" /><span>No Voiceover (Music / Visual-first)</span></label>
+        <label class="m-field" id="np-vo-wrap"><span>Voiceover WAV (optional)</span><input id="np-vo" type="text" placeholder="Optional voiceover .wav" /></label>
+        <label class="m-field" id="np-srt-wrap"><span>Transcript SRT (optional)</span><input id="np-srt" type="text" placeholder="Optional captions .srt" /></label>
+        <div id="np-error" class="m-error" style="display:none"></div>
+      </div>
+      <div class="modal-bot">
+        <button id="btn-np-cancel" class="btn-soft" type="button">Cancel</button>
+        <button id="btn-np-create" class="btn-export" type="button">Create</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Projects Dashboard Modal -->
+  <div id="projects-modal" class="modal-bg" style="display:none">
+    <div class="modal modal-wide">
+      <div class="modal-top">
+        <span>Projects Dashboard</span>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button id="btn-pd-new" class="btn-export" type="button" style="padding:4px 10px;font-size:11px">+ New Project</button>
+          <button id="btn-pd-close" class="icon-btn" type="button">✕</button>
+        </div>
+      </div>
+      <div class="modal-content">
+        <div id="projects-grid" class="pd-grid"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Modal -->
+  <div id="shortcuts-modal" class="modal-bg" style="display:none">
+    <div class="modal">
+      <div class="modal-top"><span>Keyboard Shortcuts</span><button id="btn-sc-close" class="icon-btn" type="button">✕</button></div>
+      <div class="modal-content">
+        <div class="sc-grid">
+          <span>Play / Pause</span><span class="sc-k">Space</span>
+          <span>Shuttle Rev / Pause / Fwd</span><span class="sc-k">J / K / L</span>
+          <span>Step ±0.1s / ±1s</span><span class="sc-k">← / → (Shift)</span>
+          <span>Start / End of timeline</span><span class="sc-k">Home / End</span>
+          <span>Select / Blade Mode</span><span class="sc-k">A / B</span>
+          <span>Split at playhead / Split all</span><span class="sc-k">S / Ctrl+B / Ctrl+Shift+B</span>
+          <span>Ripple trim left / right</span><span class="sc-k">Q / W</span>
+          <span>Delete / Ripple delete</span><span class="sc-k">Del / Shift+Del</span>
+          <span>Jump prev / next cut</span><span class="sc-k">↑ / ↓</span>
+          <span>Magnet / Snap / Linkage</span><span class="sc-k">P / N / ~</span>
+          <span>Disable / Group / Ungroup</span><span class="sc-k">V / Alt+G / Alt+Shift+G</span>
+          <span>AI Note on selected clip(s)</span><span class="sc-k">M</span>
+          <span>Copy / Paste / Duplicate</span><span class="sc-k">Ctrl+C / V / D</span>
+          <span>Zoom to fit timeline</span><span class="sc-k">Shift+Z</span>
+          <span>Import media / Toggle Mixer</span><span class="sc-k">Ctrl+I / Ctrl+Shift+M</span>
+          <span>Undo</span><span class="sc-k">Ctrl+Z</span>
+          <span>Redo</span><span class="sc-k">Ctrl+Shift+Z / Ctrl+Y</span>
+          <span>Save project</span><span class="sc-k">Ctrl+S</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Semantic Checkpoints / History Modal -->
+  <div id="history-modal" class="modal-bg" style="display:none">
+    <div class="modal">
+      <div class="modal-top"><span>Checkpoints &amp; Branches</span><button id="btn-hist-close" class="icon-btn" type="button">✕</button></div>
+      <div class="modal-content">
+        <div style="display:flex;gap:6px">
+          <input id="cp-label-input" type="text" placeholder="e.g. Before AI tight cut" style="flex:1" />
+          <button id="btn-cp-save" class="btn-cyan-soft" type="button">Save</button>
+        </div>
+        <div id="cp-list" class="multi-list" style="max-height:240px"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Styled In-App Prompt / Confirm Modal -->
+  <div id="ui-dialog-modal" class="modal-bg" style="display:none;z-index:160">
+    <div class="modal">
+      <div class="modal-top"><span id="uid-title">Confirm</span><button id="uid-close" class="icon-btn" type="button">✕</button></div>
+      <div class="modal-content">
+        <div id="uid-msg" class="uid-msg"></div>
+        <input id="uid-input" type="text" style="display:none" />
+        <textarea id="uid-textarea" class="note-box" style="display:none;min-height:74px"></textarea>
+      </div>
+      <div class="modal-bot">
+        <button id="uid-cancel" class="btn-soft" type="button">Cancel</button>
+        <button id="uid-ok" class="btn-export" type="button">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="clip-menu" class="ctx-menu" style="display:none"></div>
+  <div id="drop-overlay" class="drop-overlay" style="display:none">Drop audio file onto timeline to add a track</div>
+  <div id="toast" class="toast" style="display:none"></div>
+
+  <script src="state.js"></script>
+  <script src="pro_ui.js"></script>
+  <script src="graphics_pack.js"></script>
+  <script src="preview.js"></script>
+  <script src="timeline.js"></script>
+  <script src="inspector.js"></script>
+  <script src="transcript.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
