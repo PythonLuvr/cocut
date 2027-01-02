@@ -607,54 +607,99 @@ window.TimelineView = (() => {
   }
 
   function renderVoWaveformSlice(force = false) {
-    if (!voWaveCanvas || !scrollEl) return;
+    if (!scrollEl || !dynLanes) return;
+    const voClips = dynLanes.querySelectorAll('.clip.vo');
     const wf = S.state.waveform;
     const peaks = wf?.peaks || null;
+    const wfDur = Number(wf?.duration || 0);
     const totalW = Math.max(100, Math.ceil(lastVoWidthPx || innerEl?.clientWidth || scrollEl.clientWidth || 100));
     const viewW = Math.max(1, scrollEl.clientWidth || 1000);
     const scrollL = scrollEl.scrollLeft || 0;
-    const voTotalPx = wf?.duration > 0 ? Math.max(1, px(wf.duration)) : totalW;
+    const viewL = Math.max(0, scrollL - SLICE_EDGE_MARGIN_PX);
+    const viewR = Math.min(totalW, scrollL + viewW + SLICE_EDGE_MARGIN_PX);
+    const voH = 32;
+    const color = lastVoMuted ? 'rgba(110, 114, 126, 0.45)' : 'rgba(0, 206, 219, 0.92)';
 
-    // Fast path: skip DOM & canvas work completely while viewport stays inside overscanned slice
-    if (!force && peaks === lastVoPeaksRef && voSliceStart >= 0) {
-      const needL = Math.max(0, scrollL - SLICE_EDGE_MARGIN_PX);
-      const needR = Math.min(totalW, scrollL + viewW + SLICE_EDGE_MARGIN_PX);
-      if (voSliceStart <= needL && voSliceEnd >= needR && lastVoSliceKey.endsWith(`|${voTotalPx.toFixed(1)}|${lastVoMuted ? 1 : 0}|${peaks?.length || 0}|${S.state.zoomPxPerSec}`)) {
-        return;
+    if (!voClips.length) {
+      if (!voWaveCanvas) return;
+      const voTotalPx = wfDur > 0 ? Math.max(1, px(wfDur)) : totalW;
+      const { start: sliceStartX, width: sliceW } = computeSliceRange(totalW, viewW, scrollL);
+      if (voWaveCanvas.width !== sliceW) voWaveCanvas.width = sliceW;
+      if (voWaveCanvas.height !== 48) voWaveCanvas.height = 48;
+      voWaveCanvas.style.position = 'absolute';
+      voWaveCanvas.style.top = '0';
+      voWaveCanvas.style.bottom = '0';
+      voWaveCanvas.style.right = 'auto';
+      voWaveCanvas.style.left = sliceStartX + 'px';
+      voWaveCanvas.style.width = sliceW + 'px';
+      voWaveCanvas.style.height = '100%';
+      voWaveCanvas.style.pointerEvents = 'none';
+      if (peaks?.length) {
+        drawWaveform(voWaveCanvas, peaks, color, 48, { sliceStartX, totalPx: voTotalPx, dur: wfDur });
+      } else {
+        voWaveCanvas.getContext('2d').clearRect(0, 0, sliceW, 48);
       }
+      return;
     }
 
-    const { start: sliceStartX, width: sliceW } = computeSliceRange(totalW, viewW, scrollL);
-    const sliceKey = `${sliceStartX}|${sliceW}|${voTotalPx.toFixed(1)}|${lastVoMuted ? 1 : 0}|${peaks?.length || 0}|${S.state.zoomPxPerSec}`;
-    if (!force && peaks === lastVoPeaksRef && sliceKey === lastVoSliceKey) return;
-    lastVoSliceKey = sliceKey;
     lastVoPeaksRef = peaks;
-    voSliceStart = sliceStartX;
-    voSliceEnd = sliceStartX + sliceW;
+    voSliceStart = viewL;
+    voSliceEnd = viewR;
+    lastVoSliceKey = `${viewL}|${viewR}|${lastVoMuted ? 1 : 0}|${peaks?.length || 0}|${S.state.zoomPxPerSec}`;
 
-    const voH = 48;
-    if (voWaveCanvas.width !== sliceW) voWaveCanvas.width = sliceW;
-    if (voWaveCanvas.height !== voH) voWaveCanvas.height = voH;
-    // Override .wave { inset: 0; width: 100% } so only the viewport slice is positioned and sized
-    voWaveCanvas.style.position = 'absolute';
-    voWaveCanvas.style.top = '0';
-    voWaveCanvas.style.bottom = '0';
-    voWaveCanvas.style.right = 'auto';
-    voWaveCanvas.style.left = sliceStartX + 'px';
-    voWaveCanvas.style.width = sliceW + 'px';
-    voWaveCanvas.style.height = '100%';
-    voWaveCanvas.style.pointerEvents = 'none';
+    voClips.forEach(el => {
+      const wrap = el.querySelector('.clip-wave-wrap');
+      if (!wrap) return;
+      let cv = wrap.querySelector('canvas.wave');
+      if (!cv) {
+        cv = document.createElement('canvas');
+        cv.className = 'wave';
+        wrap.appendChild(cv);
+      }
+      const cStart = Number(el.dataset.tlStart || 0);
+      const cIn = Math.max(0, Number(el.dataset.voIn || 0));
+      const cDur = Math.max(0.01, Number(el.dataset.voDur || 0));
+      const clipX = px(cStart);
+      const clipW = Math.max(1, px(cDur));
+      const clipEndX = clipX + clipW;
 
-    if (peaks?.length) {
-      const color = lastVoMuted ? 'rgba(110, 114, 126, 0.45)' : 'rgba(0, 206, 219, 0.92)';
-      drawWaveform(voWaveCanvas, peaks, color, voH, {
-        sliceStartX,
-        totalPx: voTotalPx,
-        dur: wf.duration || 0,
-      });
-    } else {
-      voWaveCanvas.getContext('2d').clearRect(0, 0, sliceW, voH);
-    }
+      // Skip offscreen clips cleanly
+      if (clipEndX < viewL || clipX > viewR) return;
+
+      const localL = Math.max(0, Math.floor(viewL - clipX));
+      const localR = Math.min(Math.ceil(clipW), Math.ceil(viewR - clipX));
+      const sliceW = Math.max(1, Math.min(4096, localR - localL));
+      const clipKey = `${localL}|${sliceW}|${clipW.toFixed(1)}|${cIn.toFixed(2)}|${cDur.toFixed(2)}|${lastVoMuted ? 1 : 0}|${peaks?.length || 0}`;
+      if (!force && cv.dataset.sliceKey === clipKey) return;
+      cv.dataset.sliceKey = clipKey;
+
+      if (cv.width !== sliceW) cv.width = sliceW;
+      if (cv.height !== voH) cv.height = voH;
+      cv.style.position = 'absolute';
+      cv.style.top = '0';
+      cv.style.bottom = '0';
+      cv.style.right = 'auto';
+      cv.style.left = localL + 'px';
+      cv.style.width = sliceW + 'px';
+      cv.style.height = '100%';
+      cv.style.pointerEvents = 'none';
+
+      if (peaks?.length && wfDur > 0) {
+        const clipMuted = lastVoMuted || el.classList.contains('disabled');
+        const clipColor = clipMuted ? 'rgba(110, 114, 126, 0.45)' : 'rgba(0, 206, 219, 0.92)';
+        const startFrac = Math.max(0, Math.min(1, cIn / wfDur));
+        const endFrac = Math.max(startFrac, Math.min(1, (cIn + cDur) / wfDur));
+        drawWaveform(cv, peaks, clipColor, voH, {
+          sliceStartX: localL,
+          totalPx: clipW,
+          startFrac,
+          endFrac,
+          dur: cDur,
+        });
+      } else {
+        cv.getContext('2d').clearRect(0, 0, sliceW, voH);
+      }
+    });
   }
 
   function scheduleVoWaveRedraw() {
@@ -690,22 +735,34 @@ window.TimelineView = (() => {
   async function paintClipWave(targetEl, src, durPx, h, color, clipDur = 0, clipIn = 0) {
     const data = await S.fetchClipWave(src, 180);
     if (!data?.peaks?.length || !targetEl?.isConnected) return;
+    const srcDur = Number(data.duration);
+    if (Number.isFinite(srcDur) && srcDur > 0) {
+      targetEl.dataset.srcDur = String(srcDur);
+      const clipParent = targetEl.closest?.('.clip');
+      if (clipParent) clipParent.dataset.srcDur = String(srcDur);
+    }
     const c = document.createElement('canvas');
     c.className = 'clip-wave';
-    c.width = Math.max(20, Math.min(2000, Math.ceil(Number(durPx) || 0)));
+    const fullW = Math.max(20, Math.min(2000, Math.ceil(Number(durPx) || 0)));
+    c.width = fullW;
     c.height = h;
-    const srcDur = Number(data.duration);
     const safeDur = Number(clipDur);
     const safeIn = Math.max(0, Number(clipIn) || 0);
-    let startFrac = 0, endFrac = 1;
+    let startFrac = 0, endFrac = 1, drawPx = fullW;
     if (Number.isFinite(srcDur) && srcDur > 0 && Number.isFinite(safeDur) && safeDur > 0) {
+      const avail = Math.max(0, srcDur - safeIn);
+      const activeDur = Math.min(safeDur, avail);
       startFrac = Math.max(0, Math.min(0.99, safeIn / srcDur));
-      endFrac = Math.max(startFrac + 0.01, Math.min(1, (safeIn + safeDur) / srcDur));
+      endFrac = Math.max(startFrac + 0.005, Math.min(1, (safeIn + activeDur) / srcDur));
+      // Never stretch waveform visually past the real end of the audio file!
+      if (activeDur < safeDur - 0.02) {
+        drawPx = Math.max(1, Math.round(fullW * (activeDur / safeDur)));
+      }
     }
     drawWaveform(c, data.peaks, color, h, {
       sliceStartX: 0,
-      totalPx: c.width,
-      dur: Number.isFinite(safeDur) && safeDur > 0 ? safeDur : (Number.isFinite(srcDur) ? srcDur : 0),
+      totalPx: drawPx,
+      dur: Number.isFinite(safeDur) && safeDur > 0 ? Math.min(safeDur, Math.max(0, (Number.isFinite(srcDur) && srcDur > 0) ? (srcDur - safeIn) : safeDur)) : (Number.isFinite(srcDur) ? srcDur : 0),
       startFrac,
       endFrac,
     });
@@ -738,6 +795,64 @@ window.TimelineView = (() => {
       }
     }
     return `<svg viewBox="0 0 100 100" preserveAspectRatio="none"><path d="${pathD}" fill="rgba(0,0,0,0.52)"/><path d="${strokeD}" fill="none" stroke="rgba(255,255,255,0.82)" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>`;
+  }
+
+  // OpenCut inline draggable audio volume rubber-band line (-24 dB to +12 dB)
+  function attachVolumeLine(el, obj, locked, onSave) {
+    const minDb = -24, maxDb = 12;
+    const dbToPct = db => {
+      const clamped = Math.max(minDb, Math.min(maxDb, Number(db) || 0));
+      return 12 + ((maxDb - clamped) / (maxDb - minDb)) * 76; // 12%..88% of clip height
+    };
+    const pctToDb = pct => {
+      const clamped = Math.max(12, Math.min(88, pct));
+      const raw = maxDb - ((clamped - 12) / 76) * (maxDb - minDb);
+      return Math.round(raw * 2) / 2; // snap 0.5 dB
+    };
+    const curDb = Number(obj.gain_db || 0);
+    const line = document.createElement('div');
+    line.className = 'oc-vol-line';
+    line.style.top = dbToPct(curDb) + '%';
+    const hit = document.createElement('div');
+    hit.className = 'oc-vol-hit';
+    hit.style.top = dbToPct(curDb) + '%';
+    hit.title = `Clip volume: ${curDb >= 0 ? '+' : ''}${curDb.toFixed(1)} dB (drag vertically)`;
+    if (!locked) {
+      hit.addEventListener('mousedown', e => {
+        if (e.button !== 0) return;
+        e.preventDefault(); e.stopPropagation();
+        line.classList.add('dragging');
+        const tip = document.createElement('div');
+        tip.className = 'oc-vol-tip';
+        document.body.appendChild(tip);
+        let nextDb = Number(obj.gain_db || 0);
+        const update = ev => {
+          const r = el.getBoundingClientRect();
+          const pct = r.height > 0 ? ((ev.clientY - r.top) / r.height) * 100 : 50;
+          nextDb = pctToDb(pct);
+          const p = dbToPct(nextDb);
+          line.style.top = p + '%';
+          hit.style.top = p + '%';
+          tip.textContent = `${nextDb >= 0 ? '+' : ''}${nextDb.toFixed(1)} dB`;
+          tip.style.left = ev.clientX + 'px';
+          tip.style.top = ev.clientY + 'px';
+          obj.gain_db = nextDb;
+        };
+        update(e);
+        const onUp = () => {
+          window.removeEventListener('mousemove', update);
+          window.removeEventListener('mouseup', onUp);
+          line.classList.remove('dragging');
+          tip.remove();
+          hit.title = `Clip volume: ${nextDb >= 0 ? '+' : ''}${nextDb.toFixed(1)} dB (drag vertically)`;
+          onSave(nextDb);
+        };
+        window.addEventListener('mousemove', update);
+        window.addEventListener('mouseup', onUp);
+      });
+    }
+    el.appendChild(line);
+    el.appendChild(hit);
   }
 
   function attachFadeHandles(el, obj, dur, wPx, locked, onSave) {
@@ -1030,9 +1145,23 @@ window.TimelineView = (() => {
     for (let i = 0; i < shots.length; i++) {
       const sh = shots[i];
       if (sh.id === excludeId) continue;
-      if ((sh.lane || 'main') !== laneId) continue;
-      const e = (sh.end !== undefined && sh.end !== null) ? sh.end : (i + 1 < shots.length ? shots[i + 1].at : tot);
-      if (e > sh.at) out.push([sh.at, e]);
+      const shLane = sh.lane || 'main';
+      if (shLane !== laneId) continue;
+      let e = (sh.end !== undefined && sh.end !== null) ? Number(sh.end) : Infinity;
+      if (!Number.isFinite(e)) {
+        for (let j = i + 1; j < shots.length; j++) {
+          if ((shots[j].lane || 'main') === shLane && Number(shots[j].at || 0) > Number(sh.at || 0) + 0.0001) {
+            e = Math.min(e, Number(shots[j].at));
+          }
+        }
+        if (!Number.isFinite(e)) e = tot;
+      }
+      if (e > sh.at) out.push([Number(sh.at), e]);
+    }
+    for (const tx of (proj.texts || [])) {
+      if (tx.id === excludeId || (tx.lane || 'ov_text') !== laneId) continue;
+      const s = Number(tx.start || 0), e = Number(tx.end || 0);
+      if (e > s) out.push([s, e]);
     }
     for (const pw of (proj.pip_windows || [])) {
       if (pw.id === excludeId || (pw.lane || 'ov_cam') !== laneId) continue;
@@ -1056,6 +1185,11 @@ window.TimelineView = (() => {
     for (const sc of (proj.sfx_clips || [])) {
       if (sc.id === excludeId || (sc.lane || 'aud_2') !== laneId) continue;
       const s = Number(sc.tl_start || 0), e = s + Number(sc.dur || 0);
+      if (e > s) out.push([s, e]);
+    }
+    for (const vc of (proj.vo_clips || [])) {
+      if (vc.id === excludeId || (vc.lane || 'vo') !== laneId) continue;
+      const s = Number(vc.tl_start || 0), e = s + Number(vc.dur || 0);
       if (e > s) out.push([s, e]);
     }
     out.sort((a, b) => a[0] - b[0]);
@@ -1104,31 +1238,40 @@ window.TimelineView = (() => {
     return oAt;
   }
 
-  function detectTargetVideoLane(clientY) {
-    const els = document.elementsFromPoint ? document.elementsFromPoint(Math.max(4, innerEl.getBoundingClientRect().left + 120), clientY) : [];
-    for (const el of els) {
-      if (el.classList?.contains('drop-new-lane') && !el.textContent?.toLowerCase().includes('audio')) return { laneId: '__NEW__', el };
-      if (el.id === 'lane-shots') return { laneId: 'main', el };
-      if (el.dataset?.laneId && el.classList?.contains('lane-ov')) return { laneId: el.dataset.laneId, el };
+  function _hitLaneByY(selector, clientY, filterFn = null) {
+    if (!innerEl) return null;
+    const nodes = innerEl.querySelectorAll(selector);
+    for (const el of nodes) {
+      if (filterFn && !filterFn(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (r.height > 0 && clientY >= r.top && clientY <= r.bottom) return el;
     }
+    return null;
+  }
+
+  function detectTargetVideoLane(clientY) {
+    const newEl = _hitLaneByY('.drop-new-lane', clientY, el => !el.textContent?.toLowerCase().includes('audio'));
+    if (newEl) return { laneId: '__NEW__', el: newEl };
+    const mainEl = _hitLaneByY('#lane-shots', clientY);
+    if (mainEl) return { laneId: 'main', el: mainEl };
+    const ovEl = _hitLaneByY('.lane-ov[data-lane-id]', clientY);
+    if (ovEl) return { laneId: ovEl.dataset.laneId, el: ovEl };
     return null;
   }
 
   function detectTargetOverlayLaneOnly(clientY) {
-    const els = document.elementsFromPoint ? document.elementsFromPoint(Math.max(4, innerEl.getBoundingClientRect().left + 120), clientY) : [];
-    for (const el of els) {
-      if (el.classList?.contains('drop-new-lane') && !el.textContent?.toLowerCase().includes('audio')) return { laneId: '__NEW__', el };
-      if (el.dataset?.laneId && el.classList?.contains('lane-ov')) return { laneId: el.dataset.laneId, el };
-    }
+    const newEl = _hitLaneByY('.drop-new-lane', clientY, el => !el.textContent?.toLowerCase().includes('audio'));
+    if (newEl) return { laneId: '__NEW__', el: newEl };
+    const ovEl = _hitLaneByY('.lane-ov[data-lane-id]', clientY);
+    if (ovEl) return { laneId: ovEl.dataset.laneId, el: ovEl };
     return null;
   }
 
   function detectTargetAudioLane(clientY) {
-    const els = document.elementsFromPoint ? document.elementsFromPoint(Math.max(4, innerEl.getBoundingClientRect().left + 120), clientY) : [];
-    for (const el of els) {
-      if (el.classList?.contains('drop-new-lane') && el.textContent?.toLowerCase().includes('audio')) return { laneId: '__NEW__', el };
-      if (el.dataset?.laneId && el.classList?.contains('lane-aud')) return { laneId: el.dataset.laneId, el };
-    }
+    const newEl = _hitLaneByY('.drop-new-lane', clientY, el => el.textContent?.toLowerCase().includes('audio'));
+    if (newEl) return { laneId: '__NEW__', el: newEl };
+    const audEl = _hitLaneByY('.lane-aud[data-lane-id]', clientY);
+    if (audEl) return { laneId: audEl.dataset.laneId, el: audEl };
     return null;
   }
 
@@ -1519,9 +1662,11 @@ window.TimelineView = (() => {
           const sx = e.clientX, sy = e.clientY;
           const oS = Number(tx.start), oE = Number(tx.end), dur = Math.max(0.3, oE - oS);
           const curLane = laneId;
+          const sameOcc = getLaneOccupied(proj, curLane, tx.id);
           let nextS = oS, nextE = oE, moved = false, hoverLane = null, hoverEl = null;
           S.acquireDragLease();
           const onMove = ev => {
+            if (ev.buttons === 0) { onUp(); return; }
             if (!moved && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 3) return;
             moved = true;
             const tgt = detectTargetOverlayLaneOnly(ev.clientY);
@@ -1535,8 +1680,8 @@ window.TimelineView = (() => {
             const pps = Math.max(0.5, S.state.zoomPxPerSec || 14);
             const rawS = Math.max(0, Math.min(tot - dur, oS + (ev.clientX - sx) / pps));
             const sn = snapClipEdges(rawS, dur, tx.id, ev.altKey);
-            const clampedS = Math.max(0, Math.min(tot - dur, sn.start));
-            showSnap(sn.snapT);
+            const clampedS = hoverLane ? Math.max(0, Math.min(tot - dur, sn.start)) : clampMoveOnLane(sn.start, dur, oS, tot, sameOcc);
+            showSnap(sn.snapT !== null && Math.abs(clampedS - sn.start) < 0.01 ? sn.snapT : null);
             nextS = S.round2(clampedS); nextE = S.round2(clampedS + dur);
             tx.start = nextS; tx.end = nextE;
             el.style.left = px(nextS) + 'px';
@@ -1549,6 +1694,12 @@ window.TimelineView = (() => {
             if (!moved) return;
             if (hoverLane) {
               const targetId = hoverLane === '__NEW__' ? S.addCustomLane('ov') : hoverLane;
+              const tgtOcc = hoverLane === '__NEW__' ? [] : getLaneOccupied(proj, targetId, tx.id);
+              if (!fitsWithoutOverlap(nextS, nextE, tgtOcc)) {
+                S.showToast('Blocked — would overlap clip on that layer (drag to a new layer)');
+                el.style.left = px(oS) + 'px';
+                return;
+              }
               S.mutate(p => {
                 const t = (p.texts || []).find(x => x.id === tx.id);
                 if (t) {
@@ -1570,12 +1721,14 @@ window.TimelineView = (() => {
           h.addEventListener('mousedown', e => {
             e.preventDefault(); e.stopPropagation(); S.acquireDragLease();
             const oS = Number(tx.start), oE = Number(tx.end);
+            const occ = getLaneOccupied(proj, laneId, tx.id);
             let nextS = oS, nextE = oE, changed = false;
             const onMove = ev => {
+              if (ev.buttons === 0) { onUp(); return; }
               const sn = snapAtPx(secFromX(ev.clientX - innerEl.getBoundingClientRect().left), SNAP_PX, tx.id, ev.altKey);
               showSnap(sn); changed = true;
-              if (side === 'l') nextS = S.round2(Math.max(0, Math.min(oE - 0.3, sn)));
-              else nextE = S.round2(Math.max(oS + 0.3, Math.min(tot, sn)));
+              if (side === 'l') nextS = S.round2(clampTrimLeft(sn, oE, 0.3, occ));
+              else nextE = S.round2(clampTrimRight(sn, oS, tot, 0.3, occ));
               tx.start = nextS; tx.end = nextE;
               el.style.left = px(nextS) + 'px'; el.style.width = Math.max(18, px(nextE - nextS)) + 'px';
             };
@@ -1734,7 +1887,7 @@ window.TimelineView = (() => {
       lanePips.forEach(pip => {
         count++;
         const dur = Math.max(0.2, Number(pip.vo_e) - Number(pip.vo_s));
-        const wPx = Math.max(6, px(dur) - 2.5);
+        const wPx = Math.max(6, px(dur));
         const el = document.createElement('div');
         el.className = 'clip pip' + (pip.disabled ? ' disabled' : '') + (S.isSelected('pip', pip.id) ? ' selected' : '');
         el.style.left = px(pip.vo_s) + 'px'; el.style.width = wPx + 'px';
@@ -1843,7 +1996,7 @@ window.TimelineView = (() => {
         count++;
         const insAt = Number(ins.vo_at || 0);
         const insDur = Math.max(0.2, Number(ins.dur || 3));
-        const wPx = Math.max(18, px(insDur) - 2.5);
+        const wPx = Math.max(18, px(insDur));
         const el = document.createElement('div');
         el.className = 'clip insert' + (ins.disabled ? ' disabled' : '') + (S.isSelected('insert', ins.id) ? ' selected' : '');
         el.style.left = px(insAt) + 'px'; el.style.width = wPx + 'px';
@@ -1978,7 +2131,7 @@ window.TimelineView = (() => {
           ? s.end
           : (gi >= 0 && gi + 1 < proj.shots.length ? proj.shots[gi + 1].at : tot);
         const dur = Math.max(0.1, end - s.at);
-        const wPx = Math.max(6, px(dur) - 1.5);
+        const wPx = Math.max(6, px(dur));
         const isAdj = s.kind === 'adjustment';
         const el = document.createElement('div');
         el.className = (isAdj ? 'clip adjustment' : `clip shot-${s.kind}`) + (s.disabled ? ' disabled' : '') + (S.isSelected('shot', s.id) ? ' selected' : '');
@@ -2479,58 +2632,11 @@ window.TimelineView = (() => {
     voLane.className = 'dyn-lane lane-vo' + (voLocked ? ' lane-locked' : '');
     const voMuted = !!proj.mixer?.tracks?.vo?.mute;
     const voRow = makeLabelRow(48, `<span class="trk-code">A1</span>${makeLockBtnHtml('vo')}<button class="lbl-ico btn-mute ${voMuted ? 'off' : 'kind-aud'}" title="${voMuted ? 'Unmute voiceover' : 'Mute voiceover'}">${voMuted ? ICONS.spkOff : ICONS.mic}</button>`);
-    bindLockBtn(voRow, 'vo');
-    voRow.querySelector('.btn-mute').addEventListener('click', () => S.mutate(p => {
-      if (!p.mixer) p.mixer = { tracks: {} };
-      if (!p.mixer.tracks) p.mixer.tracks = {};
-      if (!p.mixer.tracks.vo) p.mixer.tracks.vo = {};
-      p.mixer.tracks.vo.mute = !p.mixer.tracks.vo.mute;
-    }, 'mixer'));
-    lblStack.appendChild(voRow);
-    if (!voWaveCanvas) {
-      voWaveCanvas = document.createElement('canvas');
-      voWaveCanvas.className = 'wave';
-    }
-    voLane.appendChild(voWaveCanvas);
-    lastVoWidthPx = widthPx;
-    lastVoMuted = voMuted;
-    if (voWaveScrollRaf) { cancelAnimationFrame(voWaveScrollRaf); voWaveScrollRaf = 0; }
-    renderVoWaveformSlice(true);
-    (proj.transcript || []).filter(tr => tr.cut).forEach(tr => {
-      const d = document.createElement('div'); d.className = 'vo-cut-shade';
-      d.style.left = px(tr.start) + 'px'; d.style.width = Math.max(2, px(tr.end - tr.start)) + 'px';
-      voLane.appendChild(d);
-    });
-    // Non-destructive detected pause spans — click any span to cut/restore it!
-    (S.state.pauses || []).forEach(ps => {
-      const alreadyCut = (proj.transcript || []).some(tr => tr.cut && tr.start <= ps.start + 0.05 && tr.end >= ps.end - 0.05);
-      const d = document.createElement('div');
-      d.className = 'pause-shade' + (alreadyCut ? ' cut' : '');
-      d.style.left = px(ps.start) + 'px';
-      d.style.width = Math.max(3, px(ps.end - ps.start)) + 'px';
-      d.title = `${alreadyCut ? 'Restore' : 'Cut'} pause (${ps.dur.toFixed(2)}s @ ${S.fmtTime(ps.start)})`;
-      d.addEventListener('click', e => {
-        e.stopPropagation();
-        if (voLocked) { S.showToast('VO track is locked'); return; }
-        const pid = 'pause_' + Math.round(ps.start * 100);
-        S.mutate(p => {
-          if (!Array.isArray(p.transcript)) p.transcript = [];
-          const ex = p.transcript.findIndex(x => x.id === pid);
-          if (ex >= 0) p.transcript.splice(ex, 1);
-          else p.transcript.push({ id: pid, start: ps.start, end: ps.end, text: '[pause]', cut: true });
-          p.transcript.sort((a, b) => a.start - b.start);
-        }, 'edit');
-        S.showToast(alreadyCut ? 'Pause restored' : `Cut ${ps.dur.toFixed(2)}s pause`);
-      });
-      voLane.appendChild(d);
-    });
-    renderEnvelopeInto(voLane, 'vo', tot, widthPx, 48, voLocked);
-    dynLanes.appendChild(voLane);
-
-    // 4. Dynamic Audio Sub-Lanes (Music & SFX share stackable lanes freely!)
+    // Helper shared by A1 Voiceover (vo_clips) and dynamic Music/SFX lanes
     const bindAudioClipDrag = (el, clip, arrKey, type, locked, wPx = 40) => {
       // Do NOT set HTML5 el.draggable = true — it hijacks mousemove and breaks dragging!
-      const defLane = type === 'sfx' ? 'aud_2' : 'aud_1';
+      const isVo = type === 'vo';
+      const defLane = isVo ? 'vo' : (type === 'sfx' ? 'aud_2' : 'aud_1');
       el.draggable = false;
       el.addEventListener('contextmenu', e => {
         e.preventDefault(); e.stopPropagation();
@@ -2548,14 +2654,15 @@ window.TimelineView = (() => {
         let nextStart = oStart, moved = false, hoverLane = oLane, hoverEl = null;
         S.acquireDragLease();
         const onMove = ev => {
+          if (ev.buttons === 0) { onUp(); return; }
           if (!moved && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 3) return;
           moved = true;
           const pps = Math.max(0.5, S.state.zoomPxPerSec || 14);
           const rawS = Math.max(0, Math.min(tot - oDur, oStart + (ev.clientX - sx) / pps));
           const sn = snapClipEdges(rawS, oDur, clip.id, ev.altKey);
-          const hit = detectTargetAudioLane(ev.clientY);
-          const nextLane = (hit && (hit.laneId === '__NEW__' || !isLaneLocked(hit.laneId))) ? hit.laneId : oLane;
-          if (hit?.el !== hoverEl) {
+          const hit = isVo ? null : detectTargetAudioLane(ev.clientY);
+          const nextLane = (!isVo && hit && (hit.laneId === '__NEW__' || !isLaneLocked(hit.laneId))) ? hit.laneId : oLane;
+          if (!isVo && hit?.el !== hoverEl) {
             clearLaneDragOver();
             hoverEl = hit?.el || null;
             if (hoverEl && nextLane !== oLane) hoverEl.classList.add('drag-over');
@@ -2569,14 +2676,19 @@ window.TimelineView = (() => {
           nextStart = S.round2(clampedS);
           clip.tl_start = nextStart;
           el.style.left = px(nextStart) + 'px';
+          if (isVo) {
+            el.dataset.tlStart = String(nextStart);
+            renderVoWaveformSlice(true);
+          }
         };
         const onUp = () => {
           S.releaseDragLease(); showSnap(null); clearLaneDragOver();
           window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp);
           // Restore original value before S.mutate so undo captures pre-drag state.
           clip.tl_start = oStart;
+          if (isVo) el.dataset.tlStart = String(oStart);
           if (!moved) return;
-          if (hoverLane !== oLane) {
+          if (!isVo && hoverLane !== oLane) {
             const targetId = hoverLane === '__NEW__' ? S.addCustomLane('aud') : hoverLane;
             const tgtOcc = hoverLane === '__NEW__' ? [] : getLaneOccupied(proj, targetId, clip.id);
             if (!fitsWithoutOverlap(nextStart, nextStart + oDur, tgtOcc)) {
@@ -2612,10 +2724,19 @@ window.TimelineView = (() => {
           const hadIn = clip.in !== undefined;
           const oEnd = oStart + oDur;
           const occ = getLaneOccupied(proj, clip.lane || defLane, clip.id);
+          const voMax = isVo ? Number(proj.meta?.vo_len_s || 0) : 0;
+          const fileMax = isVo
+            ? voMax
+            : (Number(clip.src_dur || 0) || (S.getCachedClipDuration ? S.getCachedClipDuration(clip.src) : 0) || Number(el.dataset.srcDur || 0) || 0);
+          if (!isVo && fileMax <= 0 && clip.src && S.fetchClipWave) S.fetchClipWave(clip.src, 180);
+          const canLoop = !isVo && !!clip.loop;
           let nextStart = oStart, nextIn = oIn, nextDur = oDur, changed = false;
           const onMove = ev => {
             const dt = (ev.clientX - sx) / Math.max(0.5, S.state.zoomPxPerSec || 14);
             changed = true;
+            const liveMax = isVo
+              ? voMax
+              : (fileMax || (S.getCachedClipDuration ? S.getCachedClipDuration(clip.src) : 0) || Number(el.dataset.srcDur || 0) || 0);
             if (side === 'l') {
               const snappedS = snapAtPx(Math.max(0, oStart + dt), SNAP_PX, clip.id, ev.altKey);
               const clampedS = clampTrimLeft(snappedS, oEnd, 0.2, occ);
@@ -2624,19 +2745,34 @@ window.TimelineView = (() => {
               nextStart = S.round2(oStart + delta);
               nextIn = S.round2(oIn + delta);
               nextDur = S.round2(oDur - delta);
+              if (!canLoop && liveMax > 0 && nextIn + nextDur > liveMax) {
+                nextDur = S.round2(Math.max(0.2, liveMax - nextIn));
+              }
             } else {
-              const snappedE = snapAtPx(Math.max(oStart + 0.2, Math.min(tot, oEnd + dt)), SNAP_PX, clip.id, ev.altKey);
-              const clampedE = clampTrimRight(snappedE, oStart, tot, 0.2, occ);
+              const maxEnd = (!canLoop && liveMax > 0) ? Math.min(tot, oStart + Math.max(0.2, liveMax - oIn)) : tot;
+              const snappedE = snapAtPx(Math.max(oStart + 0.2, Math.min(maxEnd, oEnd + dt)), SNAP_PX, clip.id, ev.altKey);
+              const clampedE = clampTrimRight(snappedE, oStart, maxEnd, 0.2, occ);
               showSnap(clampedE);
               nextDur = S.round2(clampedE - oStart);
             }
             clip.tl_start = nextStart; clip.in = nextIn; clip.dur = nextDur;
             el.style.left = px(nextStart) + 'px'; el.style.width = Math.max(18, px(nextDur)) + 'px';
+            if (isVo) {
+              el.dataset.tlStart = String(nextStart);
+              el.dataset.voIn = String(nextIn);
+              el.dataset.voDur = String(nextDur);
+              renderVoWaveformSlice(true);
+            }
           };
           const onUp = () => {
             S.releaseDragLease(); showSnap(null); window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp);
             clip.tl_start = oStart; clip.dur = oDur;
             if (hadIn) clip.in = oIn; else delete clip.in;
+            if (isVo) {
+              el.dataset.tlStart = String(oStart);
+              el.dataset.voIn = String(oIn);
+              el.dataset.voDur = String(oDur);
+            }
             if (changed && (nextStart !== oStart || nextIn !== oIn || nextDur !== oDur)) {
               S.mutate(p => {
                 const c = (p[arrKey] || []).find(x => x.id === clip.id);
@@ -2650,19 +2786,103 @@ window.TimelineView = (() => {
       });
     };
 
+    bindLockBtn(voRow, 'vo');
+    voRow.querySelector('.btn-mute').addEventListener('click', () => S.mutate(p => {
+      if (!p.mixer) p.mixer = { tracks: {} };
+      if (!p.mixer.tracks) p.mixer.tracks = {};
+      if (!p.mixer.tracks.vo) p.mixer.tracks.vo = {};
+      p.mixer.tracks.vo.mute = !p.mixer.tracks.vo.mute;
+    }, 'mixer'));
+    lblStack.appendChild(voRow);
+
+    const voClipsArr = Array.isArray(proj.vo_clips) ? proj.vo_clips : [];
+    voClipsArr.forEach(vc => {
+      const vcDur = Math.max(0.2, Number(vc.dur || 0));
+      const vcStart = Math.max(0, Number(vc.tl_start || 0));
+      const vcIn = Math.max(0, Number(vc.in || 0));
+      const wPx = Math.max(18, px(vcDur));
+      const el = document.createElement('div');
+      el.className = 'clip vo' + (vc.disabled ? ' disabled' : '') + (S.isSelected('vo', vc.id) ? ' selected' : '');
+      el.style.left = px(vcStart) + 'px';
+      el.style.width = wPx + 'px';
+      el.dataset.voId = vc.id;
+      el.dataset.tlStart = String(vcStart);
+      el.dataset.voIn = String(vcIn);
+      el.dataset.voDur = String(vcDur);
+      const nm = vc.label || shortName(vc.src || proj.meta?.vo_path || 'Voiceover');
+      el.innerHTML = `<div class="aud-hdr">${escHtml(nm)}</div><div class="clip-wave-wrap"></div>`;
+      el.title = `${nm} (${vcDur.toFixed(1)}s)`;
+      decorateClipEl(el, 'vo', vc.id);
+      if (wPx > 32) attachFadeHandles(el, vc, vcDur, wPx, voLocked, (fi, fo) => S.mutate(p => {
+        const c = (p.vo_clips || []).find(x => x.id === vc.id);
+        if (c) { c.fade_in_s = fi; c.fade_out_s = fo; }
+      }));
+      attachVolumeLine(el, vc, voLocked, db => S.mutate(p => {
+        const c = (p.vo_clips || []).find(x => x.id === vc.id);
+        if (c) c.gain_db = db;
+      }, 'edit'));
+      bindAudioClipDrag(el, vc, 'vo_clips', 'vo', voLocked, wPx);
+      voLane.appendChild(el);
+    });
+
+    lastVoWidthPx = widthPx;
+    lastVoMuted = voMuted;
+    if (voWaveScrollRaf) { cancelAnimationFrame(voWaveScrollRaf); voWaveScrollRaf = 0; }
+    (proj.transcript || []).filter(tr => tr.cut).forEach(tr => {
+      const d = document.createElement('div'); d.className = 'vo-cut-shade';
+      d.style.left = px(tr.start) + 'px'; d.style.width = Math.max(2, px(tr.end - tr.start)) + 'px';
+      voLane.appendChild(d);
+    });
+    // Non-destructive detected pause spans — click any span to cut/restore it!
+    (S.state.pauses || []).forEach(ps => {
+      const alreadyCut = (proj.transcript || []).some(tr => tr.cut && tr.start <= ps.start + 0.05 && tr.end >= ps.end - 0.05);
+      const d = document.createElement('div');
+      d.className = 'pause-shade' + (alreadyCut ? ' cut' : '');
+      d.style.left = px(ps.start) + 'px';
+      d.style.width = Math.max(3, px(ps.end - ps.start)) + 'px';
+      d.title = `${alreadyCut ? 'Restore' : 'Cut'} pause (${ps.dur.toFixed(2)}s @ ${S.fmtTime(ps.start)})`;
+      d.addEventListener('click', e => {
+        e.stopPropagation();
+        if (voLocked) { S.showToast('VO track is locked'); return; }
+        const pid = 'pause_' + Math.round(ps.start * 100);
+        S.mutate(p => {
+          if (!Array.isArray(p.transcript)) p.transcript = [];
+          const ex = p.transcript.findIndex(x => x.id === pid);
+          if (ex >= 0) p.transcript.splice(ex, 1);
+          else p.transcript.push({ id: pid, start: ps.start, end: ps.end, text: '[pause]', cut: true });
+          p.transcript.sort((a, b) => a.start - b.start);
+        }, 'edit');
+        S.showToast(alreadyCut ? 'Pause restored' : `Cut ${ps.dur.toFixed(2)}s pause`);
+      });
+      voLane.appendChild(d);
+    });
+    renderEnvelopeInto(voLane, 'vo', tot, widthPx, 48, voLocked);
+    dynLanes.appendChild(voLane);
+    renderVoWaveformSlice(true);
+
+    // 4. Dynamic Audio Sub-Lanes (Music & SFX share stackable lanes freely!)
+
     const musMuted = !!proj.mixer?.tracks?.music?.mute;
     const sfxMuted = !!proj.mixer?.tracks?.sfx?.mute;
+    const mutedLanesSet = new Set(Array.isArray(proj.muted_lanes) ? proj.muted_lanes : []);
     for (let auIdx = 0; auIdx < audLanes.length; auIdx++) {
       const laneId = audLanes[auIdx];
       const auCode = `A${auIdx + 2}`;
       const locked = isLaneLocked(laneId);
+      const laneMuted = mutedLanesSet.has(laneId);
       const laneEl = document.createElement('div');
-      laneEl.className = 'dyn-lane lane-aud' + (locked ? ' lane-locked' : '');
+      laneEl.className = 'dyn-lane lane-aud' + (locked ? ' lane-locked' : '') + (laneMuted ? ' lane-muted' : '');
       laneEl.dataset.laneId = laneId;
       wireLaneDropTarget(laneEl, laneId, 'aud');
 
-      const lrow = makeLabelRow(36, `<span class="trk-code">${auCode}</span>${makeLockBtnHtml(laneId)}<span class="lbl-ico kind-aud" title="Audio layer">${ICONS.note}</span>`);
+      const lrow = makeLabelRow(36, `<span class="trk-code">${auCode}</span>${makeLockBtnHtml(laneId)}<button class="lbl-ico btn-mute ${laneMuted ? 'off' : 'kind-aud'}" title="${laneMuted ? 'Unmute ' + auCode : 'Mute ' + auCode}">${laneMuted ? ICONS.spkOff : ICONS.note}</button>`);
       bindLockBtn(lrow, laneId);
+      lrow.querySelector('.btn-mute').addEventListener('click', () => S.mutate(p => {
+        if (!Array.isArray(p.muted_lanes)) p.muted_lanes = [];
+        const idx = p.muted_lanes.indexOf(laneId);
+        if (idx >= 0) p.muted_lanes.splice(idx, 1);
+        else p.muted_lanes.push(laneId);
+      }, 'mixer'));
       lblStack.appendChild(lrow);
 
       let cnt = 0;
@@ -2670,24 +2890,25 @@ window.TimelineView = (() => {
         cnt++;
         const mcDur = Math.max(0, Number(mc.dur || 0));
         const mcStart = Number(mc.tl_start || 0);
-        const wPx = Math.max(18, px(mcDur) - 2);
+        const wPx = Math.max(18, px(mcDur));
         const el = document.createElement('div');
-        el.className = 'clip music' + (mc.disabled ? ' disabled' : '') + (S.isSelected('music', mc.id) ? ' selected' : '');
+        el.className = 'clip music' + ((mc.disabled || laneMuted) ? ' disabled' : '') + (S.isSelected('music', mc.id) ? ' selected' : '');
         el.style.left = px(mcStart) + 'px'; el.style.width = wPx + 'px';
         const nm = shortName(mc.src);
         el.innerHTML = `<div class="aud-hdr">${escHtml(nm)}</div><div class="clip-wave-wrap"></div>`;
-        el.title = `${nm} (${mcDur.toFixed(1)}s)`;
+        el.title = `${nm} (${mcDur.toFixed(1)}s)${laneMuted ? ' [Track Muted]' : ''}`;
         decorateClipEl(el, 'music', mc.id);
         paintClipWave(
           el.querySelector('.clip-wave-wrap'),
           mc.src,
           wPx,
           24,
-          (musMuted || mc.disabled) ? 'rgba(110, 114, 126, 0.45)' : 'rgba(0, 206, 219, 0.78)',
+          (musMuted || laneMuted || mc.disabled) ? 'rgba(110, 114, 126, 0.45)' : 'rgba(0, 206, 219, 0.78)',
           mcDur,
           Number(mc.in || 0)
         );
         attachFadeHandles(el, mc, mcDur, wPx, locked, (fi, fo) => S.mutate(p => { const c = (p.music_clips || []).find(x => x.id === mc.id); if (c) { c.fade_in_s = fi; c.fade_out_s = fo; } }, 'edit'));
+        attachVolumeLine(el, mc, locked, db => S.mutate(p => { const c = (p.music_clips || []).find(x => x.id === mc.id); if (c) c.gain_db = db; }, 'edit'));
         bindAudioClipDrag(el, mc, 'music_clips', 'music', locked, wPx);
         laneEl.appendChild(el);
       });
@@ -2695,24 +2916,25 @@ window.TimelineView = (() => {
         cnt++;
         const scDur = Math.max(0, Number(sc.dur || 0));
         const scStart = Number(sc.tl_start || 0);
-        const wPx = Math.max(20, px(scDur) - 2);
+        const wPx = Math.max(20, px(scDur));
         const el = document.createElement('div');
-        el.className = 'clip sfx' + (sc.disabled ? ' disabled' : '') + (S.isSelected('sfx', sc.id) ? ' selected' : '');
+        el.className = 'clip sfx' + ((sc.disabled || laneMuted) ? ' disabled' : '') + (S.isSelected('sfx', sc.id) ? ' selected' : '');
         el.style.left = px(scStart) + 'px'; el.style.width = wPx + 'px';
         const nm = shortName(sc.src);
         el.innerHTML = `<div class="aud-hdr">${escHtml(nm)}</div><div class="clip-wave-wrap"></div>`;
-        el.title = `${nm} (${scDur.toFixed(1)}s)`;
+        el.title = `${nm} (${scDur.toFixed(1)}s)${laneMuted ? ' [Track Muted]' : ''}`;
         decorateClipEl(el, 'sfx', sc.id);
         paintClipWave(
           el.querySelector('.clip-wave-wrap'),
           sc.src,
           wPx,
           24,
-          (sfxMuted || sc.disabled) ? 'rgba(110, 114, 126, 0.45)' : 'rgba(148, 130, 186, 0.80)',
+          (sfxMuted || laneMuted || sc.disabled) ? 'rgba(110, 114, 126, 0.45)' : 'rgba(148, 130, 186, 0.80)',
           scDur,
           Number(sc.in || 0)
         );
         if (wPx > 32) attachFadeHandles(el, sc, scDur, wPx, locked, (fi, fo) => S.mutate(p => { const c = (p.sfx_clips || []).find(x => x.id === sc.id); if (c) { c.fade_in_s = fi; c.fade_out_s = fo; } }, 'edit'));
+        attachVolumeLine(el, sc, locked, db => S.mutate(p => { const c = (p.sfx_clips || []).find(x => x.id === sc.id); if (c) c.gain_db = db; }, 'edit'));
         bindAudioClipDrag(el, sc, 'sfx_clips', 'sfx', locked, wPx);
         laneEl.appendChild(el);
       });
@@ -2729,6 +2951,14 @@ window.TimelineView = (() => {
     lblStack.appendChild(makeLabelRow(16, ''));
 
     dynLanes.classList.toggle('blade-cursor', S.state.toolMode === 'blade');
+    // OpenCut active track row highlight: highlight any track containing a selected clip
+    const allLaneEls = [...dynLanes.querySelectorAll('.dyn-lane')];
+    const allLblRows = [...lblStack.querySelectorAll('.lbl-row')];
+    allLaneEls.forEach((lEl, idx) => {
+      const hasSel = !!lEl.querySelector('.clip.selected');
+      lEl.classList.toggle('has-selected', hasSel);
+      if (allLblRows[idx]) allLblRows[idx].classList.toggle('has-selected', hasSel);
+    });
     // Expand #timeline-scroll to full lane content height so .tl-body owns vertical scroll
     // and bottom audio lanes (A2+) are never clipped or made unclickable by overflow-x: auto.
     scrollEl.style.minHeight = '';
@@ -3040,10 +3270,71 @@ window.TimelineView = (() => {
       }
       selectedKeySet = nextKeys;
     }
+    // Always-visible pinned horizontal scrollbar (two-way synced with #timeline-scroll)
+    const hTrack = document.getElementById('tl-hscroll-track');
+    const hThumb = document.getElementById('tl-hscroll-thumb');
+    const syncHScrollBar = () => {
+      if (!hTrack || !hThumb || !scrollEl) return;
+      const trackW = hTrack.clientWidth || 0;
+      const viewW = scrollEl.clientWidth || 0;
+      const totW = Math.max(scrollEl.scrollWidth || 0, innerEl?.scrollWidth || 0);
+      if (trackW <= 0 || totW <= viewW + 1) {
+        hThumb.style.width = `${trackW}px`;
+        hThumb.style.left = '0px';
+        hThumb.style.opacity = '0.28';
+        return;
+      }
+      const thumbW = Math.max(36, Math.min(trackW, (viewW / totW) * trackW));
+      const maxScroll = Math.max(1, totW - viewW);
+      const maxLeft = Math.max(0, trackW - thumbW);
+      const left = Math.max(0, Math.min(maxLeft, (scrollEl.scrollLeft / maxScroll) * maxLeft));
+      hThumb.style.width = `${thumbW.toFixed(1)}px`;
+      hThumb.style.left = `${left.toFixed(1)}px`;
+      hThumb.style.opacity = '1';
+    };
+    scrollEl.addEventListener('scroll', syncHScrollBar, { passive: true });
+    window.addEventListener('resize', syncHScrollBar);
+    if (window.ResizeObserver && scrollEl) new ResizeObserver(syncHScrollBar).observe(scrollEl);
+    hTrack?.addEventListener('pointerdown', e => {
+      if (!scrollEl || !hThumb) return;
+      const viewW = scrollEl.clientWidth || 0;
+      const totW = Math.max(scrollEl.scrollWidth || 0, innerEl?.scrollWidth || 0);
+      const maxScroll = Math.max(0, totW - viewW);
+      if (maxScroll <= 0) return;
+      const trackRect = hTrack.getBoundingClientRect();
+      const thumbW = hThumb.getBoundingClientRect().width || 36;
+      const maxLeft = Math.max(1, trackRect.width - thumbW);
+      const startOnThumb = e.target === hThumb;
+      const startX = e.clientX;
+      const startScroll = scrollEl.scrollLeft;
+      if (S.state.autoFollow) { S.state.autoFollow = false; syncFollowBtn?.(); }
+      if (!startOnThumb) {
+        const clickLeft = Math.max(0, Math.min(maxLeft, e.clientX - trackRect.left - thumbW * 0.5));
+        scrollEl.scrollLeft = (clickLeft / maxLeft) * maxScroll;
+        syncHScrollBar();
+      }
+      const baseScroll = startOnThumb ? startScroll : scrollEl.scrollLeft;
+      hThumb.classList.add('dragging');
+      const onMv = ev => {
+        const dx = ev.clientX - startX;
+        const next = Math.max(0, Math.min(maxScroll, baseScroll + (dx / maxLeft) * maxScroll));
+        scrollEl.scrollLeft = next;
+        syncHScrollBar();
+      };
+      const onUp = () => {
+        hThumb.classList.remove('dragging');
+        window.removeEventListener('pointermove', onMv);
+        window.removeEventListener('pointerup', onUp);
+      };
+      window.addEventListener('pointermove', onMv);
+      window.addEventListener('pointerup', onUp);
+    });
+    syncHScrollBar();
+
     S.subscribe(r => {
-      if (r === 'playhead') updatePlayhead();
+      if (r === 'playhead') { updatePlayhead(); syncHScrollBar(); }
       else if (r === 'select') updateSelectionClasses();
-      else if (r !== 'meta' && r !== 'saved') render();
+      else if (r !== 'meta' && r !== 'saved') { render(); syncHScrollBar(); }
     });
   }
 

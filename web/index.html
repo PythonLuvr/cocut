@@ -7,7 +7,7 @@
   <link rel="icon" type="image/png" href="icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" media="print" onload="this.media='all'" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Montserrat:ital,wght@0,700;0,800;0,900;1,900&display=swap" media="print" onload="this.media='all'" />
   <link rel="stylesheet" href="styles.css" onerror="if(!this.dataset.retry){this.dataset.retry='1';this.href='styles.css?r='+Date.now();}" />
   <script>
     window.addEventListener('DOMContentLoaded', () => {
@@ -54,6 +54,7 @@
           <span class="dot ok" id="sync-pill"></span>
           <span id="saved-time">Saved</span>
         </span>
+        <button id="btn-save-top" class="btn-save-top" type="button" title="Save now (Ctrl+S)">Save</button>
         <button id="btn-history" class="hist-btn" type="button" title="Checkpoints & branches">History</button>
       </div>
       <div class="tb-center">
@@ -141,23 +142,19 @@
 
         <!-- Audio / Library Tab -->
         <div id="left-library" class="tab-body">
-          <div class="split-inner">
-            <nav class="cat-rail" id="audio-rail">
-              <button class="rail-item active" data-lib="music" type="button">Music</button>
-              <button class="rail-item" data-lib="sfx" type="button">SFX</button>
-              <button class="rail-item" data-lib="memes" id="audio-rail-clips" type="button" style="display:none">Clips &amp; B-Roll</button>
-            </nav>
-            <div class="cat-main">
-              <div class="search-row">
-                <input id="lib-search" type="text" placeholder="Search audio" />
-              </div>
-              <div id="lib-moods" class="filter-row nowrap"></div>
-              <div id="lib-list" class="lib-list"></div>
-              <div class="add-audio-row">
-                <input id="custom-music-path" type="text" placeholder="Paste file path…" />
-                <button id="btn-add-music" class="btn-soft" type="button">Add</button>
-              </div>
-            </div>
+          <div class="lib-top-tabs" id="audio-rail">
+            <button class="lib-tab-btn active" data-lib="music" type="button">Music</button>
+            <button class="lib-tab-btn" data-lib="sfx" type="button">SFX</button>
+            <button class="lib-tab-btn" data-lib="memes" id="audio-rail-clips" type="button" style="display:none">Clips</button>
+          </div>
+          <div class="search-row">
+            <input id="lib-search" type="text" placeholder="Search audio" />
+          </div>
+          <div id="lib-moods" class="filter-row"></div>
+          <div id="lib-list" class="lib-list"></div>
+          <div class="add-audio-row">
+            <input id="custom-music-path" type="text" placeholder="Paste local file path…" />
+            <button id="btn-add-music" class="btn-soft" type="button">Add</button>
           </div>
         </div>
 
@@ -260,6 +257,13 @@
               <div class="sz-action"></div>
               <div class="sz-title"></div>
               <div class="sz-vertical"></div>
+              <div id="guide-thirds" class="oc-guide-thirds" style="display:none">
+                <span class="oc-gt-v1"></span><span class="oc-gt-v2"></span>
+                <span class="oc-gt-h1"></span><span class="oc-gt-h2"></span>
+              </div>
+              <div id="guide-center" class="oc-guide-center" style="display:none">
+                <span class="oc-gc-v"></span><span class="oc-gc-h"></span>
+              </div>
             </div>
             <div id="text-overlay-layer" class="text-overlay-layer"></div>
             <video id="vid-pip" class="pip-video" muted playsinline preload="auto" style="display:none"></video>
@@ -276,7 +280,7 @@
 
         <div class="transport">
           <div class="tc-wrap">
-            <span id="timecode-cur" class="tc-cur">00:00:00:00</span>
+            <span id="timecode-cur" class="tc-cur editable" title="Click to jump to a timecode (e.g. 10:15 or 615)">00:00:00:00</span>
             <span class="tc-sep">/</span>
             <span id="timecode-tot" class="tc-tot">00:00:00:00</span>
           </div>
@@ -300,7 +304,15 @@
               <option value="1:1">1:1</option>
               <option value="4:5">4:5</option>
             </select>
-            <button id="btn-safe-zones" class="t-icon" type="button" title="Toggle safe zones overlay">
+            <select id="sel-preview-zoom" class="aspect-sel" title="Preview zoom (middle-drag or background-drag to pan when zoomed)">
+              <option value="fit" selected>Fit</option>
+              <option value="50">50%</option>
+              <option value="75">75%</option>
+              <option value="100">100%</option>
+              <option value="150">150%</option>
+              <option value="200">200%</option>
+            </select>
+            <button id="btn-safe-zones" class="t-icon" type="button" title="Composition guides (Off → Safe Zones → Rule of Thirds → Center → All)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="1.5"/><rect x="7" y="7" width="10" height="10" stroke-dasharray="2 2"/></svg>
             </button>
             <button id="btn-scopes" class="t-icon" type="button" title="Toggle video scopes (Waveform / Histogram / Parade)">
@@ -382,6 +394,9 @@
           <button id="btn-trim-right" class="icon-btn" type="button" title="Ripple trim right of playhead (W)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M13 4v16M13 12h7M17 9l3 3-3 3"/><rect x="4" y="6" width="6" height="12" rx="1"/></svg>
           </button>
+          <button id="btn-close-gaps" class="icon-btn" type="button" title="Close gaps — pack main A1 audio &amp; V1 video tracks to front">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v16"/><path d="M20 12H8"/><path d="M12 8l-4 4 4 4"/></svg>
+          </button>
           <button id="btn-delete" class="icon-btn" type="button" title="Delete (Del) · Ripple (Shift+Del)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/></svg>
           </button>
@@ -442,14 +457,40 @@
           </div>
         </div>
       </div>
+      <div id="tl-hscroll-bar" class="tl-hscroll-bar" aria-label="Timeline horizontal scroll">
+        <div class="tl-hscroll-spacer"></div>
+        <div id="tl-hscroll-track" class="tl-hscroll-track">
+          <div id="tl-hscroll-thumb" class="tl-hscroll-thumb"></div>
+        </div>
+      </div>
     </section>
   </div>
 
   <!-- Export Modal -->
   <div id="export-modal" class="modal-bg" style="display:none">
-    <div class="modal">
-      <div class="modal-top"><span>Export</span><button id="btn-export-close" class="icon-btn" type="button">✕</button></div>
+    <div class="modal modal-export">
+      <div class="modal-top"><span>Export Video</span><button id="btn-export-close" class="icon-btn" type="button">✕</button></div>
       <div class="modal-content">
+        <div class="exp-loc-box">
+          <label class="m-field"><span>File Name</span>
+            <input id="exp-filename" type="text" placeholder="my-video.mp4" />
+          </label>
+          <div class="m-field">
+            <span>Save Folder</span>
+            <div class="exp-path-row">
+              <input id="exp-dir" type="text" placeholder="C:\Users\...\Videos" />
+              <button id="btn-exp-browse-dir" class="btn-soft exp-pick-btn" type="button" title="Choose save folder">Browse…</button>
+              <button id="btn-exp-save-as" class="btn-soft exp-pick-btn" type="button" title="Open native Save As dialog">Save As…</button>
+            </div>
+          </div>
+          <div id="exp-quick-dirs" class="exp-chips"></div>
+          <div class="exp-preview-row">
+            <span id="exp-full-preview" class="exp-preview-path" title="Full output path"></span>
+            <button id="btn-exp-open-dir" class="exp-mini-link" type="button" title="Open destination folder in Explorer">Open Folder</button>
+          </div>
+          <input id="exp-out-path" type="hidden" />
+        </div>
+
         <label class="m-field"><span>Platform Preset</span>
           <select id="exp-preset" class="clean-sel">
             <option value="youtube_1080">YouTube 1080p (16:9 · 1920×1080)</option>
@@ -457,9 +498,13 @@
             <option value="reels_916">Reels / TikTok / Shorts (9:16 · 1080×1920)</option>
             <option value="square_11">LinkedIn / IG Square (1:1 · 1080×1080)</option>
             <option value="portrait_45">IG Portrait (4:5 · 1080×1350)</option>
-            <option value="custom">Custom</option>
+            <option value="custom">Custom Resolution</option>
           </select>
         </label>
+        <div class="np-grid-2" id="exp-custom-dims" style="display:none">
+          <label class="m-field"><span>Width (px)</span><input id="exp-width" type="number" min="320" max="7680" step="2" value="1920" /></label>
+          <label class="m-field"><span>Height (px)</span><input id="exp-height" type="number" min="320" max="4320" step="2" value="1080" /></label>
+        </div>
         <div class="np-grid-2">
           <label class="m-field"><span>Format</span>
             <select id="exp-format" class="clean-sel">
@@ -471,7 +516,7 @@
           <label class="m-field" id="exp-codec-wrap"><span>Codec</span>
             <select id="exp-codec" class="clean-sel">
               <option value="auto">H.264 Auto (NVENC/CPU)</option>
-              <option value="cpu">H.264 CPU</option>
+              <option value="cpu">H.264 CPU (x264)</option>
             </select>
           </label>
         </div>
@@ -485,17 +530,22 @@
           </label>
           <label class="m-field"><span>Quality</span>
             <select id="exp-quality" class="clean-sel">
-              <option value="draft">Draft</option>
-              <option value="standard" selected>Standard</option>
-              <option value="high">High</option>
+              <option value="draft">Draft (Fast · Smaller)</option>
+              <option value="standard" selected>Standard (Balanced)</option>
+              <option value="high">High (Best Quality)</option>
             </select>
           </label>
         </div>
-        <label class="m-field"><span>Save to</span><input id="exp-out-path" type="text" /></label>
-        <label class="m-check"><input id="exp-loudnorm" type="checkbox" checked /><span>Normalize loudness (-14 LUFS)</span></label>
+        <label class="m-check"><input id="exp-loudnorm" type="checkbox" checked /><span>Normalize loudness (-14 LUFS YouTube standard)</span></label>
+
+        <div id="exp-summary" class="exp-summary"></div>
+
         <div id="export-progress-wrap" style="display:none">
           <div class="pbar"><div id="export-progress-fill" class="pfill"></div></div>
-          <div id="export-progress-msg" class="pmsg">Starting…</div>
+          <div class="exp-prog-row">
+            <div id="export-progress-msg" class="pmsg">Starting…</div>
+            <button id="btn-exp-reveal-done" class="btn-soft exp-reveal-btn" type="button" style="display:none">Show in Folder</button>
+          </div>
         </div>
       </div>
       <div class="modal-bot">

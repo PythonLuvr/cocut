@@ -31,6 +31,7 @@ import math
 import mimetypes
 import os
 import pathlib
+from pathlib import Path
 import queue
 import re
 import shutil
@@ -358,15 +359,14 @@ def watch_project_loop():
         try:
             active_p = _get_active_project_path()
             if active_p and active_p.exists():
-                mt = active_p.stat().st_mtime
+                mt = active_p.stat().st_mtime_ns
                 with _state_lock:
                     same_path = (_active_project_path == active_p)
                     changed = same_path and (mt != _last_mtime)
-                    if changed:
-                        _last_mtime = mt
                 if changed:
                     data = json.loads(active_p.read_text(encoding="utf-8"))
                     with _state_lock:
+                        _last_mtime = mt
                         skip = (data.get("rev") == _last_written_rev and data.get("updated_by") == "browser")
                     if not skip:
                         print(f"[SYNC] External update {active_p.parent.name} rev={data.get('rev')} by={data.get('updated_by')}", flush=True)
@@ -700,6 +700,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, {"project": proj, "pieces": pieces, "export": exp_snap})
             return
 
+        if path == "/api/openverse/search":
+            import sfx_align
+            q = (qs.get("q", [""])[0] or "").strip()
+            try:
+                limit = int(qs.get("limit", ["12"])[0])
+            except Exception:
+                limit = 12
+            cc0 = qs.get("cc0", ["0"])[0] in ("1", "true", "yes")
+            res = sfx_align.search_openverse(q, limit=limit, cc0_only=cc0)
+            self.send_json(200 if res.get("ok") else 502, res)
+            return
+
         if path == "/api/library":
             global _lib_cache
             if _lib_cache is None or qs.get("refresh", ["0"])[0] == "1":
@@ -854,6 +866,23 @@ class Handler(BaseHTTPRequestHandler):
             with _export_lock:
                 exp_snap = dict(_export_status)
             self.send_json(200, exp_snap)
+            return
+
+        if path == "/api/export/locations":
+            proj_path = _resolve_project_path(qs.get("project_id", [""])[0])
+            home = pathlib.Path.home()
+            locs = []
+            for label, cand in [
+                ("Videos", home / "Videos"),
+                ("Desktop", home / "Desktop"),
+                ("Downloads", home / "Downloads"),
+            ]:
+                if cand.exists():
+                    locs.append({"label": label, "dir": str(cand)})
+            if proj_path and proj_path.parent.exists():
+                proj_exp = proj_path.parent / "exports"
+                locs.append({"label": "Project", "dir": str(proj_exp)})
+            self.send_json(200, {"ok": True, "locations": locs, "sep": os.sep})
             return
 
         if path == "/api/captions/status":
@@ -1087,14 +1116,16 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads((raw or b"{}").decode("utf-8"))
                 proj = body.get("project", body)
                 base_rev = body.get("base_rev", None)
-                updated_by = body.get("updated_by", "browser")
+                updated_by = body.get("updated_by") or "external"
                 pid = body.get("project_id") or qs.get("project_id", [""])[0]
                 proj_path = _resolve_project_path(pid)
                 if not proj_path:
                     self.send_json(404, {"ok": False, "error": "Project not found"})
                     return
                 code, payload = _save_project(proj, updated_by, base_rev=base_rev, project_path=proj_path, enforce_locks=True)
-                if code == 200 and updated_by != "browser":
+                active_p = _get_active_project_path()
+                is_active = bool(active_p and proj_path.resolve() == active_p.resolve())
+                if code == 200 and updated_by != "browser" and is_active:
                     new_rev = payload["rev"]
                     print(f"[SYNC] API update {proj_path.parent.name} rev={new_rev} by={updated_by}", flush=True)
                     broadcast("project_updated", {"rev": new_rev, "id": proj.get("id", proj_path.parent.name), "updated_by": updated_by})
@@ -1445,6 +1476,28 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"ok": False, "error": str(e)})
             return
 
+        if path == "/api/sfx/peak":
+            try:
+                import sfx_align
+                body = json.loads((raw or b"{}").decode("utf-8"))
+                src = str(body.get("src", "")).strip()
+                target_cut = body.get("target_cut_s")
+                target_cut_f = float(target_cut) if target_cut is not None else None
+                proj_path = _resolve_project_path(body.get("project_id"))
+                if not proj_path or not proj_path.exists():
+                    self.send_json(404, {"ok": False, "error": "No active project"})
+                    return
+                proj = json.loads(proj_path.read_text(encoding="utf-8"))
+                p = _resolve_src_for_project(src, proj, proj_path.parent)
+                if not p or not p.exists():
+                    self.send_json(404, {"ok": False, "error": "Audio file not found or outside allowed roots"})
+                    return
+                res = sfx_align.analyze_sfx(str(p), target_cut_s=target_cut_f)
+                self.send_json(200 if res.get("ok") else 400, res)
+            except Exception as e:
+                self.send_json(400, {"ok": False, "error": str(e)})
+            return
+
         if path == "/api/audio/normalize":
             try:
                 body = json.loads((raw or b"{}").decode("utf-8"))
@@ -1523,6 +1576,95 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(400, {"ok": False, "error": str(e)})
             return
 
+        if path == "/api/export/pick_path":
+            try:
+                body = json.loads((raw or b"{}").decode("utf-8")) if raw else {}
+            except Exception:
+                body = {}
+            mode = str(body.get("mode", "folder")).lower()
+            init_dir = str(body.get("initial_dir") or "").strip()
+            init_file = str(body.get("initial_file") or "export.mp4").strip()
+            fmt = str(body.get("format") or "mp4").lower().lstrip(".")
+            if not init_dir or not Path(init_dir).exists():
+                vid_dir = Path.home() / "Videos"
+                init_dir = str(vid_dir if vid_dir.exists() else Path.home())
+            helper = (
+                "import json, sys, tkinter as tk\n"
+                "from tkinter import filedialog\n"
+                "cfg = json.loads(sys.argv[1])\n"
+                "root = tk.Tk()\n"
+                "root.withdraw()\n"
+                "try:\n"
+                "    root.attributes('-topmost', True)\n"
+                "    root.focus_force()\n"
+                "except Exception:\n"
+                "    pass\n"
+                "if cfg['mode'] == 'save_file':\n"
+                "    ext = cfg['fmt']\n"
+                "    ftypes = {\n"
+                "        'mp4': [('MP4 Video', '*.mp4'), ('All Files', '*.*')],\n"
+                "        'mp3': [('MP3 Audio', '*.mp3'), ('All Files', '*.*')],\n"
+                "        'wav': [('WAV Audio', '*.wav'), ('All Files', '*.*')],\n"
+                "    }.get(ext, [('All Files', '*.*')])\n"
+                "    res = filedialog.asksaveasfilename(\n"
+                "        parent=root, title='Save Export As',\n"
+                "        initialdir=cfg['init_dir'], initialfile=cfg['init_file'],\n"
+                "        defaultextension='.' + ext, filetypes=ftypes,\n"
+                "    )\n"
+                "else:\n"
+                "    res = filedialog.askdirectory(\n"
+                "        parent=root, title='Choose Export Folder',\n"
+                "        initialdir=cfg['init_dir'], mustexist=False,\n"
+                "    )\n"
+                "root.destroy()\n"
+                "print(res or '', end='')\n"
+            )
+            try:
+                cfg_arg = json.dumps({"mode": mode, "init_dir": init_dir, "init_file": init_file, "fmt": fmt})
+                r = subprocess.run([sys.executable, "-c", helper, cfg_arg], capture_output=True, text=True, timeout=180)
+                chosen = (r.stdout or "").strip()
+                if not chosen:
+                    self.send_json(200, {"ok": True, "cancelled": True})
+                    return
+                cp = Path(chosen)
+                if mode == "save_file":
+                    self.send_json(200, {
+                        "ok": True, "cancelled": False,
+                        "path": str(cp), "dir": str(cp.parent), "filename": cp.name,
+                    })
+                else:
+                    self.send_json(200, {
+                        "ok": True, "cancelled": False,
+                        "dir": str(cp), "path": str(cp / init_file), "filename": init_file,
+                    })
+            except Exception as e:
+                self.send_json(500, {"ok": False, "error": str(e)})
+            return
+
+        if path == "/api/export/reveal":
+            try:
+                body = json.loads((raw or b"{}").decode("utf-8")) if raw else {}
+                target = str(body.get("path") or "").strip()
+                if not target:
+                    self.send_json(400, {"ok": False, "error": "No path provided"})
+                    return
+                tp = Path(target)
+                if os.name == "nt":
+                    if tp.is_file():
+                        subprocess.Popen(["explorer", "/select,", str(tp)])
+                    else:
+                        folder = tp if tp.is_dir() else tp.parent
+                        folder.mkdir(parents=True, exist_ok=True)
+                        subprocess.Popen(["explorer", str(folder)])
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", "-R", str(tp)] if tp.exists() else ["open", str(tp.parent)])
+                else:
+                    subprocess.Popen(["xdg-open", str(tp if tp.is_dir() else tp.parent)])
+                self.send_json(200, {"ok": True})
+            except Exception as e:
+                self.send_json(500, {"ok": False, "error": str(e)})
+            return
+
         if path == "/api/export":
             try:
                 body = json.loads((raw or b"{}").decode("utf-8")) if raw else {}
@@ -1540,6 +1682,13 @@ class Handler(BaseHTTPRequestHandler):
                     overrides[k] = body[k]
             if body.get("out_path") and "export_out" not in overrides:
                 overrides["export_out"] = str(body["out_path"])
+            if overrides.get("export_out"):
+                try:
+                    Path(overrides["export_out"]).parent.mkdir(parents=True, exist_ok=True)
+                except Exception:
+                    pass
+            if "loudnorm" in body and body["loudnorm"] is not None:
+                overrides["loudnorm_enabled"] = bool(body["loudnorm"])
             if "include_outro" in body and "outro_enabled" not in overrides:
                 overrides["outro_enabled"] = bool(body["include_outro"])
             if "quality" in body and "crf" not in overrides:

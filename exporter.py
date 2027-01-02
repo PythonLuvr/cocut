@@ -12,6 +12,7 @@ Bakes every editor feature identically:
 - Full 5-track audio mixer (VO, Game Bed, Cut-ins, Music, SFX) w/ gain, pan, M/S, 3-band EQ, auto-ducking, & keyframed volume envelopes
 - Optional loudnorm (-14 LUFS) & safe outro append (adds silent audio if outro lacks an audio stream)
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import math
@@ -62,11 +63,12 @@ def has_nvenc():
         if _nvenc_available is not None:
             return _nvenc_available
         try:
+            # RTX 40-series NVENC requires >= 256x256 (128x128 fails with 'Frame Dimension less than minimum')
             r = subprocess.run(
                 [
                     "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "lavfi", "-i", "color=c=black:s=128x128:r=30:d=0.1",
-                    "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
+                    "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30:d=0.1",
+                    "-pix_fmt", "yuv420p", "-frames:v", "1", "-c:v", "h264_nvenc", "-f", "null", "-",
                 ],
                 capture_output=True,
                 timeout=15,
@@ -95,7 +97,7 @@ def _video_enc_args(fps, codec=None, crf=None, with_audio=False):
         q = int(crf) if crf not in (None, "") else 20
         q = max(0, min(51, q))
         args = [
-            "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", str(q), "-b:v", "0",
+            "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(q), "-b:v", "0",
             "-pix_fmt", "yuv420p", "-r", str(eff_fps), "-video_track_timescale", str(ts),
             "-g", str(gop), "-bf", "2",
         ]
@@ -103,7 +105,7 @@ def _video_enc_args(fps, codec=None, crf=None, with_audio=False):
         q = int(crf) if crf not in (None, "") else 19
         q = max(0, min(51, q))
         args = [
-            "-c:v", "libx264", "-preset", "medium", "-crf", str(q),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(q),
             "-pix_fmt", "yuv420p", "-r", str(eff_fps), "-video_track_timescale", str(ts),
             "-g", str(gop), "-bf", "2",
         ]
@@ -394,7 +396,7 @@ def _clean_hex_color(val, default="00ff00"):
     s = re.sub(r"[^0-9a-fA-F]", "", str(val or "").strip().lstrip("#"))
     return s.lower() if len(s) == 6 else default
 
-NEW_TRANSITIONS = ("wipe_left", "wipe_right", "slide_left", "slide_right", "zoom")
+NEW_TRANSITIONS = ("wipe_left", "wipe_right", "slide_left", "slide_right", "zoom", "zoom_cut", "flash_white")
 
 def _clean_speed_curve(raw_pts):
     """Validate speed_curve_pts array of [{x, y}] (>=2 pts) with x in [0,1] and y in [0.25,4.0]."""
@@ -836,6 +838,15 @@ def _build_transition_filter(it, W=1920, H=1080):
             f":h='2*trunc((ih*(1+0.25*max(0,1-t/{td:.3f})))/2)':eval=frame"
             f",crop={W}:{H},setsar=1,fade=t=in:st=0:d={fade_d:.3f}"
         )
+    if tr == "zoom_cut":
+        return (
+            f",scale=w='2*trunc((iw*(1+0.18*max(0,1-t/{td:.3f})))/2)'"
+            f":h='2*trunc((ih*(1+0.18*max(0,1-t/{td:.3f})))/2)':eval=frame"
+            f",crop={W}:{H},setsar=1"
+        )
+    if tr == "flash_white":
+        # Fade in from white over td seconds (works on both opaque base and RGBA overlay)
+        return f",fade=t=in:st=0:d={td:.3f}:c=white"
     return ""
 
 def _build_anim_filter(it, W=1920, H=1080, keep_alpha=False):
@@ -1108,17 +1119,13 @@ def _apply_letter_spacing(text, letter_spacing):
 def _resolve_fontfile(font_family="", bold=False, italic=False):
     """Cross-platform font lookup supporting common families + bold/italic variants."""
     fam = str(font_family or "").strip().lower()
+    fam_no_sans = fam.replace("sans-serif", "").replace("sans serif", "")
     # Map font family hints to candidate filenames across Windows, macOS, and Linux
     candidates = []
-    if "serif" in fam or "fraunces" in fam or "georgia" in fam or "times" in fam:
-        if bold and italic:
-            candidates += ["georgiaz.ttf", "timesbi.ttf", "DejaVuSerif-BoldItalic.ttf"]
-        elif bold:
-            candidates += ["georgiab.ttf", "timesbd.ttf", "DejaVuSerif-Bold.ttf"]
-        elif italic:
-            candidates += ["georgiai.ttf", "timesi.ttf", "DejaVuSerif-Italic.ttf"]
-        else:
-            candidates += ["georgia.ttf", "times.ttf", "DejaVuSerif.ttf"]
+    if "montserrat" in fam or "arial black" in fam:
+        candidates += ["Montserrat-Black.ttf", "Montserrat-ExtraBold.ttf", "Montserrat-Bold.ttf", "ariblk.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"]
+    elif "impact" in fam:
+        candidates += ["impact.ttf", "ariblk.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"]
     elif "mono" in fam or "ibm" in fam or "courier" in fam or "consolas" in fam:
         if bold and italic:
             candidates += ["consolaz.ttf", "courbi.ttf", "DejaVuSansMono-BoldOblique.ttf"]
@@ -1128,8 +1135,15 @@ def _resolve_fontfile(font_family="", bold=False, italic=False):
             candidates += ["consolai.ttf", "couri.ttf", "DejaVuSansMono-Oblique.ttf"]
         else:
             candidates += ["consola.ttf", "cour.ttf", "DejaVuSansMono.ttf"]
-    elif "impact" in fam:
-        candidates += ["impact.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"]
+    elif "serif" in fam_no_sans or "fraunces" in fam or "georgia" in fam or "times" in fam:
+        if bold and italic:
+            candidates += ["georgiaz.ttf", "timesbi.ttf", "DejaVuSerif-BoldItalic.ttf"]
+        elif bold:
+            candidates += ["georgiab.ttf", "timesbd.ttf", "DejaVuSerif-Bold.ttf"]
+        elif italic:
+            candidates += ["georgiai.ttf", "timesi.ttf", "DejaVuSerif-Italic.ttf"]
+        else:
+            candidates += ["georgia.ttf", "times.ttf", "DejaVuSerif.ttf"]
     else:
         if bold and italic:
             candidates += ["arialbi.ttf", "segoeuiz.ttf", "DejaVuSans-BoldOblique.ttf", "LiberationSans-BoldItalic.ttf"]
@@ -1185,7 +1199,9 @@ def _build_drawtext_filter(tx, tf_esc):
     parts.append(f"fontsize={sz}")
 
     if align == "left":
-        parts.append(f"x=(w*{xp:.3f})")
+        # Anchor left spine cleanly so word-by-word multi-line stacks never jitter horizontally
+        lx = max(0.04, xp - 0.14) if xp > 0.55 else xp
+        parts.append(f"x=(w*{lx:.3f})")
     elif align == "right":
         parts.append(f"x=(w*{xp:.3f}-text_w)")
     else:
@@ -1239,6 +1255,9 @@ def _resolve_pip_cfg(global_ps, win, W, H):
         for k in ("x_pct", "y_pct", "w_pct", "h_pct", "border_px", "border_color", "crop", "scale", "opacity", "radius", "flip_h"):
             if win.get(k) is not None:
                 merged[k] = win[k]
+    # Per-clip w_pct/h_pct already encode the final size (matches preview) — don't double-scale
+    if isinstance(win, dict) and win.get("w_pct") is not None:
+        merged.pop("scale", None)
     sc = _clamp(merged.get("scale", 1.0), 0.1, 4.0, 1.0)
     pw = max(2, int(round(float(merged.get("w_pct", 0.233)) * W * sc)) // 2 * 2)
     ph = max(2, int(round(float(merged.get("h_pct", 0.233)) * H * sc)) // 2 * 2)
@@ -1300,7 +1319,7 @@ def _is_transparent_layer(shot, has_lower):
         if bm in ("blur", "color", "black"):
             return False
         return True
-    if shot.get("cutout_src"):
+    if shot.get("cutout_src") or str(shot.get("bg_mode") or "").strip().lower() == "transparent":
         return True
     ck = shot.get("chroma_key") or {}
     if isinstance(ck, dict) and ck.get("enabled"):
@@ -1454,8 +1473,15 @@ def export_project(project_path, progress_cb=None, overrides=None):
     ps = proj.get("pip_style", {})
     pip_wins = sorted([x for x in proj.get("pip_windows", []) if not x.get("disabled")], key=lambda x: float(x.get("vo_s", 0.0)))
     inserts = sorted([x for x in proj.get("inserts", []) if not x.get("disabled")], key=lambda x: float(x.get("vo_at", 0.0)))
-    music_clips = [x for x in proj.get("music_clips", []) if not x.get("disabled")]
-    sfx_clips = [x for x in proj.get("sfx_clips", []) if not x.get("disabled")]
+    muted_lanes = set(proj.get("muted_lanes") or [])
+    music_clips = [x for x in proj.get("music_clips", []) if not x.get("disabled") and (x.get("lane") or "aud_1") not in muted_lanes]
+    sfx_clips = [x for x in proj.get("sfx_clips", []) if not x.get("disabled") and (x.get("lane") or "aud_2") not in muted_lanes]
+
+    vo_clips_active = [vc for vc in (proj.get("vo_clips") or []) if not vc.get("disabled")] if isinstance(proj.get("vo_clips"), list) else []
+    if vo_clips_active:
+        vo_tl_len = max((float(vc.get("tl_start", 0.0) or 0.0) + float(vc.get("dur", 0.0) or 0.0)) for vc in vo_clips_active)
+    else:
+        vo_tl_len = vo_len
 
     raw_active_shots = [s for s in proj.get("shots", []) if not s.get("disabled") and s.get("kind") != "adjustment"]
     raw_adj_shots = [s for s in proj.get("shots", []) if not s.get("disabled") and s.get("kind") == "adjustment"]
@@ -1463,7 +1489,7 @@ def export_project(project_path, progress_cb=None, overrides=None):
     max_shot_at = max((float(s.get("at", 0.0)) for s in raw_active_shots), default=0.0)
     max_mus_end = max((float(c.get("tl_start", 0.0)) + float(c.get("dur", 0.0)) for c in music_clips), default=0.0)
     max_sfx_end = max((float(c.get("tl_start", 0.0)) + float(c.get("dur", 0.0)) for c in sfx_clips), default=0.0)
-    total_dur = max(vo_len + outro_tail, max_shot_end, max_mus_end, max_sfx_end)
+    total_dur = max(vo_tl_len + outro_tail, max_shot_end, max_mus_end, max_sfx_end)
     if total_dur <= 0.05 and raw_active_shots:
         total_dur = max_shot_at + 5.0
     if total_dur <= 0.05:
@@ -1489,10 +1515,14 @@ def export_project(project_path, progress_cb=None, overrides=None):
     def _prepare_layer(s, s_at, s_end, va, vb, is_overlay=False):
         fx = _extract_clip_fx(s)
         tr_mode = str(s.get("transition", "none") or "none").strip().lower()
+        if tr_mode == "dissolve":
+            tr_mode = "crossfade"
+        tr_d_raw = s.get("transition_dur")
+        tr_d = _clamp(tr_d_raw, 0.05, 5.0, 0.45) if tr_d_raw is not None else (0.28 if tr_mode == "dip_black" else 0.18)
         is_start = abs(va - s_at) < 0.03
         is_end = abs(vb - s_end) < 0.03
-        fi_s = (float(s.get("fade_in_s", 0.0)) + (0.28 if tr_mode == "dip_black" else (0.18 if tr_mode == "crossfade" else 0.0))) if is_start else 0.0
-        fo_s = (float(s.get("fade_out_s", 0.0)) + (0.28 if tr_mode == "dip_black" else (0.18 if tr_mode == "crossfade" else 0.0))) if is_end else 0.0
+        fi_s = (float(s.get("fade_in_s", 0.0)) + (tr_d if tr_mode in ("dip_black", "crossfade") else 0.0)) if is_start else 0.0
+        fo_s = (float(s.get("fade_out_s", 0.0)) + (tr_d if tr_mode == "dip_black" else 0.0)) if is_end else 0.0
         if is_start and fx["anim_in"] == "fade":
             ai_d = _clamp(s.get("anim_in_dur"), 0.0, 10.0, 0.5) if s.get("anim_in_dur") is not None else 0.5
             fi_s = max(fi_s, ai_d)
@@ -1505,21 +1535,22 @@ def export_project(project_path, progress_cb=None, overrides=None):
             cand_c = _resolve(fx["cutout_src"], media_root, proj_dir)
             if pathlib.Path(cand_c).exists():
                 cutout_abs = cand_c
-        kind = s.get("kind", "video")
+        kind = str(s.get("kind", "video") or "video").strip().lower()
+        is_img_ext = str(s.get("src", "") or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp"))
         if kind == "cam":
             if not has_raw_cam and not cutout_abs:
                 return {"kind": "gap", "src_abs": "", "in": 0.0, "is_cutout": False, "audio_bed": False, "speed": 1.0, "fi": 0.0, "fo": 0.0, "tr_in": "none", "zoom": 1.0, "pan_x": 0.0, "pan_y": 0.0, **fx}
             vis_src = cutout_abs or raw_cam
             return {
                 "kind": "cam", "src_abs": vis_src, "audio_src_abs": raw_cam if cutout_abs else vis_src,
-                "is_cutout": bool(cutout_abs), "in": 0.0 if cutout_abs else va,
+                "is_cutout": bool(cutout_abs), "in": max(0.0, va - s_at) if cutout_abs else va,
                 "audio_bed": False, "speed": 1.0, "fi": fi_s, "fo": fo_s,
                 "tr_in": tr_mode if is_start else "none",
                 "zoom": float(s.get("zoom", 1.0)), "pan_x": float(s.get("pan_x", 0.0)), "pan_y": float(s.get("pan_y", 0.0)),
                 "is_overlay": is_overlay,
                 **fx,
             }
-        if kind == "photo":
+        if kind in ("photo", "image") or (is_img_ext and not (cutout_abs and cutout_abs.lower().endswith((".webm", ".mp4", ".mov")))):
             if cutout_abs:
                 vis_src = cutout_abs
             else:
@@ -1529,22 +1560,22 @@ def export_project(project_path, progress_cb=None, overrides=None):
                 if is_overlay:
                     framed = _make_framed_photo(orig_p, tmp_dir, W=W, H=H, transparent=True)
                 else:
-                    bm = fx["bg_mode"] or "blur"
+                    bm = fx["bg_mode"] or "black"
                     framed = _make_framed_photo(orig_p, tmp_dir, W=W, H=H, bg_mode=bm, bg_color=fx["bg_color"])
                 vis_src = str(framed)
             return {
                 "kind": "photo", "src_abs": vis_src, "is_cutout": bool(cutout_abs),
-                "in": 0.0, "zoom": float(s.get("zoom", 1.06)), "audio_bed": False,
+                "in": 0.0, "zoom": float(s.get("zoom", 1.0)), "audio_bed": False,
                 "fi": fi_s, "fo": fo_s, "tr_in": tr_mode if is_start else "none",
                 "is_overlay": is_overlay,
                 "is_rgba_photo": bool(is_overlay or cutout_abs),
                 **fx,
             }
-        # video
+        # video (including transparent WebM cutout overlays — ALWAYS offset in_t by va - s_at!)
         raw_src = _resolve(s["src"], media_root, proj_dir)
         vis_src = cutout_abs or raw_src
         aud_bed = bool(s.get("audio_bed", str(s.get("src", "")).startswith("missions/"))) and not fx["muted"]
-        in_t = 0.0 if cutout_abs else (float(s.get("in", 0.0)) + max(0.0, va - s_at) * spd)
+        in_t = float(s.get("in", 0.0)) + max(0.0, va - s_at) * spd
         if fx["loop"] and vis_src and pathlib.Path(vis_src).exists():
             mdur = probe_media_duration(vis_src)
             if mdur > 0.1:
@@ -1717,13 +1748,14 @@ def export_project(project_path, progress_cb=None, overrides=None):
         )
         return sig
 
-    # Render video segments (content-hashed cache including W, H, FPS, codec, crf, mtime/size)
+    # Render video segments in parallel (content-hashed cache including W, H, FPS, codec, crf, mtime/size)
     seg_files = []
+    seg_jobs = []
     for idx, it in enumerate(items):
         ov_list = it.get("overlays") or []
         pip_cfg = it.get("pip_cfg")
         key_obj = (
-            "v3", W, H, eff_fps, eff_codec_name, crf,
+            "v4", W, H, eff_fps, eff_codec_name, crf,
             it["n_frames"],
             bool(it.get("fade_out", False)),
             _build_layer_cache_sig(it),
@@ -1742,28 +1774,32 @@ def export_project(project_path, progress_cb=None, overrides=None):
             elif fo > 0.02:
                 fade_tail += f",fade=t=out:st={max(0, it['exact_dur']-fo):.3f}:d={fo:.3f}"
 
+            tmp_seg_p = seg_p.with_suffix(".tmp.mp4")
             has_composite = bool(ov_list) or (pip_cfg is not None)
             if not has_composite:
                 # Single-layer fast path
-                in_dec = ["-c:v", "libvpx-vp9"] if (it.get("is_cutout") and str(it["src_abs"]).lower().endswith(".webm")) else []
+                in_dec = ["-c:v", "libvpx-vp9"] if ((it.get("is_cutout") or it.get("bg_mode") == "transparent") and str(it["src_abs"]).lower().endswith(".webm")) else []
                 if it["kind"] == "gap":
                     cmd = [
                         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                         "-f", "lavfi", "-i", f"color=c=black:s={W}x{H}:r={eff_fps}:d={it['exact_dur']:.4f}",
                         "-frames:v", str(it["n_frames"]),
-                    ] + enc_v + [str(seg_p)]
+                    ] + enc_v + [str(tmp_seg_p)]
                 elif it["kind"] == "photo":
                     tr_f, _ = _build_transform_filter(it, W, H, is_photo=True)
                     fx_tail = _build_clip_fx_tail(it, W, H, keep_alpha=False)
                     if it.get("is_cutout"):
                         # Preserve cutout aspect ratio without stretching
                         vf = f"format=rgba,premultiply=inplace=1,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black@1,fps={eff_fps},setsar=1{tr_f}{fx_tail}{fade_tail},format=yuv420p"
-                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-framerate", str(eff_fps), "-i", it["src_abs"], "-vf", vf, "-frames:v", str(it["n_frames"])] + enc_v + [str(seg_p)]
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-framerate", str(eff_fps), "-i", it["src_abs"], "-vf", vf, "-frames:v", str(it["n_frames"])] + enc_v + [str(tmp_seg_p)]
+                    elif float(it.get("zoom", 1.0)) <= 1.005:
+                        vf = f"scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,fps={eff_fps},setsar=1{tr_f}{fx_tail}{fade_tail},format=yuv420p"
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-framerate", str(eff_fps), "-i", it["src_abs"], "-vf", vf, "-frames:v", str(it["n_frames"])] + enc_v + [str(tmp_seg_p)]
                     else:
                         z_end = it.get("zoom", 1.06)
                         z_step = (z_end - 1.0) / max(1, it["n_frames"] - 1)
                         vf = f"scale={W*2}:{H*2}:flags=lanczos,zoompan=z='min(1.0+{z_step:.8f}*on,{z_end:.4f})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={it['n_frames']}:s={W}x{H}:fps={eff_fps},setsar=1{tr_f}{fx_tail}{fade_tail}"
-                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", it["src_abs"], "-vf", vf, "-frames:v", str(it["n_frames"])] + enc_v + [str(seg_p)]
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", it["src_abs"], "-vf", vf, "-frames:v", str(it["n_frames"])] + enc_v + [str(tmp_seg_p)]
                 else:
                     spd = float(it.get("speed", 1.0))
                     rev_f = ",reverse" if it.get("reversed") else ""
@@ -1779,13 +1815,13 @@ def export_project(project_path, progress_cb=None, overrides=None):
                         tail_chain = f"{of_f}{fx_tail}{fade_tail}".lstrip(",")
                         tail_part = f"[v_sr]{tail_chain}[out]" if tail_chain else "[v_sr]null[out]"
                         fc = f"[0:v]{cut_pre}{vf_video}{zp}{rev_f}[v_pre];{sr_chain};{tail_part}"
-                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + loop_args + ["-ss", f"{it['in']:.4f}", "-t", f"{total_src_d + 0.25:.4f}"] + in_dec + ["-i", it["src_abs"], "-filter_complex", fc, "-map", "[out]", "-frames:v", str(it["n_frames"])] + enc_v + [str(seg_p)]
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + loop_args + ["-ss", f"{it['in']:.4f}", "-t", f"{total_src_d + 0.25:.4f}"] + in_dec + ["-i", it["src_abs"], "-filter_complex", fc, "-map", "[out]", "-frames:v", str(it["n_frames"])] + enc_v + [str(tmp_seg_p)]
                     else:
                         spd_f = f",setpts=PTS/{spd:.3f}" if abs(spd - 1.0) > 0.02 else ""
                         of_f = f",minterpolate=fps={eff_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir" if (it.get("optical_flow") and spd < 0.99) else ""
                         in_t_args = ["-t", f"{it['exact_dur'] * spd + 0.25:.4f}"] if it.get("reversed") else []
                         vf = f"{cut_pre}{vf_video}{zp}{rev_f}{spd_f}{of_f}{fx_tail}{fade_tail}"
-                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + loop_args + ["-ss", f"{it['in']:.4f}"] + in_t_args + in_dec + ["-i", it["src_abs"], "-frames:v", str(it["n_frames"]), "-vf", vf] + enc_v + [str(seg_p)]
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + loop_args + ["-ss", f"{it['in']:.4f}"] + in_t_args + in_dec + ["-i", it["src_abs"], "-frames:v", str(it["n_frames"]), "-vf", vf] + enc_v + [str(tmp_seg_p)]
             else:
                 # True multi-layer compositing (base + overlays + optional PiP)
                 inputs_args = []
@@ -1802,6 +1838,11 @@ def export_project(project_path, progress_cb=None, overrides=None):
                         tr_f, _ = _build_transform_filter(it, W, H, is_photo=True)
                         fx_tail = _build_clip_fx_tail(it, W, H, keep_alpha=False)
                         fc_parts.append(f"[{in_idx}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,fps={eff_fps},setsar=1{tr_f}{fx_tail},format=rgba[l0]")
+                    elif float(it.get("zoom", 1.0)) <= 1.005:
+                        inputs_args += ["-loop", "1", "-framerate", str(eff_fps), "-i", it["src_abs"]]
+                        tr_f, _ = _build_transform_filter(it, W, H, is_photo=True)
+                        fx_tail = _build_clip_fx_tail(it, W, H, keep_alpha=False)
+                        fc_parts.append(f"[{in_idx}:v]scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,fps={eff_fps},setsar=1{tr_f}{fx_tail},format=rgba[l0]")
                     else:
                         inputs_args += ["-i", it["src_abs"]]
                         z_end = it.get("zoom", 1.06)
@@ -1810,7 +1851,7 @@ def export_project(project_path, progress_cb=None, overrides=None):
                         fx_tail = _build_clip_fx_tail(it, W, H, keep_alpha=False)
                         fc_parts.append(f"[{in_idx}:v]scale={W*2}:{H*2}:flags=lanczos,zoompan=z='min(1.0+{z_step:.8f}*on,{z_end:.4f})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={it['n_frames']}:s={W}x{H}:fps={eff_fps},setsar=1{tr_f}{fx_tail},format=rgba[l0]")
                 else:
-                    in_dec = ["-c:v", "libvpx-vp9"] if (it.get("is_cutout") and str(it["src_abs"]).lower().endswith(".webm")) else []
+                    in_dec = ["-c:v", "libvpx-vp9"] if ((it.get("is_cutout") or it.get("bg_mode") == "transparent") and str(it["src_abs"]).lower().endswith(".webm")) else []
                     loop_args = ["-stream_loop", "-1"] if it.get("loop") else []
                     spd = float(it.get("speed", 1.0))
                     rev_f = ",reverse" if it.get("reversed") else ""
@@ -1837,8 +1878,9 @@ def export_project(project_path, progress_cb=None, overrides=None):
 
                 # Overlay layers (bottom to top), preserving full RGBA transparency
                 for oi, ol in enumerate(ov_list):
-                    ol_in_dec = ["-c:v", "libvpx-vp9"] if (ol.get("is_cutout") and str(ol["src_abs"]).lower().endswith(".webm")) else []
+                    ol_in_dec = ["-c:v", "libvpx-vp9"] if ((ol.get("is_cutout") or ol.get("bg_mode") == "transparent") and str(ol["src_abs"]).lower().endswith(".webm")) else []
                     ol_anim = _build_anim_filter(ol, W, H, keep_alpha=True)
+                    ol_tr = _build_transition_filter(ol, W, H)
                     ol_fi, ol_fo = float(ol.get("fi", 0.0)), float(ol.get("fo", 0.0))
                     ol_fade = ""
                     if ol_fi > 0.02: ol_fade += f",fade=t=in:st=0:d={ol_fi:.3f}:alpha=1"
@@ -1852,10 +1894,10 @@ def export_project(project_path, progress_cb=None, overrides=None):
                         if z_end > 1.005 and not ol.get("is_cutout"):
                             z_rate = (z_end - 1.0) / max(0.05, it["exact_dur"])
                             z_expr = f"scale=w='2*trunc((iw*(1+{z_rate:.6f}*t))/2)':h='2*trunc((ih*(1+{z_rate:.6f}*t))/2)':eval=frame"
-                            ov_chain = f"[{in_idx}:v]format=rgba,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,fps={eff_fps}{tr_f}{fx_tail}{ol_anim}{ol_fade},{z_expr}[ov{oi}]"
+                            ov_chain = f"[{in_idx}:v]format=rgba,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,fps={eff_fps}{tr_f}{fx_tail}{ol_anim}{ol_tr}{ol_fade},{z_expr}[ov{oi}]"
                             ov_xy = "x='(W-w)/2':y='(H-h)/2'"
                         else:
-                            ov_chain = f"[{in_idx}:v]format=rgba,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,fps={eff_fps}{tr_f}{fx_tail}{ol_anim}{ol_fade}[ov{oi}]"
+                            ov_chain = f"[{in_idx}:v]format=rgba,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1,fps={eff_fps}{tr_f}{fx_tail}{ol_anim}{ol_tr}{ol_fade}[ov{oi}]"
                             ov_xy = "x=0:y=0"
                     else:
                         ol_loop = ["-stream_loop", "-1"] if ol.get("loop") else []
@@ -1866,11 +1908,11 @@ def export_project(project_path, progress_cb=None, overrides=None):
                         tr_f, _ = _build_transform_filter(ol, W, H, is_photo=False, keep_alpha=True)
                         fx_tail = _build_clip_fx_tail(ol, W, H, keep_alpha=True)
                         inputs_args += ol_loop + ["-ss", f"{ol['in']:.4f}"] + in_t_args + ol_in_dec + ["-i", ol["src_abs"]]
-                        ov_chain = f"[{in_idx}:v]format=rgba,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1{rev_f}{spd_f}{tr_f}{fx_tail}{ol_anim}{ol_fade},fps={eff_fps}[ov{oi}]"
+                        ov_chain = f"[{in_idx}:v]format=rgba,scale={W}:{H}:force_original_aspect_ratio=decrease,pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,setsar=1{rev_f}{spd_f}{tr_f}{fx_tail}{ol_anim}{ol_tr}{ol_fade},fps={eff_fps}[ov{oi}]"
                         ov_xy = "x=0:y=0"
                     fc_parts.append(ov_chain)
                     nxt_lbl = f"l{oi + 1}"
-                    fc_parts.append(f"[{cur_lbl}][ov{oi}]overlay={ov_xy}:shortest=1:format=auto[{nxt_lbl}]")
+                    fc_parts.append(f"[{cur_lbl}][ov{oi}]overlay={ov_xy}:eof_action=pass:format=auto[{nxt_lbl}]")
                     cur_lbl = nxt_lbl
                     in_idx += 1
 
@@ -1885,13 +1927,36 @@ def export_project(project_path, progress_cb=None, overrides=None):
 
                 fc_parts.append(f"[{cur_lbl}]format=yuv420p,setsar=1{fade_tail}[out]")
                 fc = ";".join(fc_parts)
-                cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs_args + ["-filter_complex", fc, "-map", "[out]", "-frames:v", str(it["n_frames"])] + enc_v + [str(seg_p)]
+                cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + inputs_args + ["-filter_complex", fc, "-map", "[out]", "-frames:v", str(it["n_frames"])] + enc_v + [str(tmp_seg_p)]
 
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            seg_jobs.append((idx, cmd, tmp_seg_p, seg_p))
+
+    cached_count = len(items) - len(seg_jobs)
+    if seg_jobs:
+        workers = 4 if eff_codec_name == "h264_nvenc" else max(2, min(4, (os.cpu_count() or 4) // 2))
+        enc_tag = "GPU NVENC" if eff_codec_name == "h264_nvenc" else "CPU"
+        log(4 + 62 * cached_count / max(1, len(items)), f"Rendering {len(seg_jobs)} clips ({enc_tag} ×{workers})...")
+        done_n = cached_count
+
+        def _run_seg(job):
+            j_idx, j_cmd, j_tmp, j_dst = job
+            r = subprocess.run(j_cmd, capture_output=True, text=True, timeout=300)
             if r.returncode != 0:
-                raise RuntimeError(f"FFmpeg seg {idx} failed: {r.stderr[-500:]}")
-        if (idx + 1) % 10 == 0 or idx == len(items) - 1:
-            log(4 + 62 * (idx + 1) / len(items), f"Video {idx+1}/{len(items)}")
+                try: j_tmp.unlink(missing_ok=True)
+                except Exception: pass
+                raise RuntimeError(f"FFmpeg seg {j_idx} failed: {r.stderr[-500:]}")
+            j_tmp.replace(j_dst)
+            return j_idx
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_run_seg, jb) for jb in seg_jobs]
+            for fut in as_completed(futs):
+                fut.result()
+                done_n += 1
+                if done_n % 4 == 0 or done_n == len(items):
+                    log(4 + 62 * done_n / max(1, len(items)), f"Video {done_n}/{len(items)} ({enc_tag})")
+    else:
+        log(66, f"All {len(items)} video clips cached!")
 
     concat_list = tmp_dir / "concat.txt"
     concat_list.write_text("\n".join(f"file '{p.as_posix()}'" for p in seg_files), encoding="utf-8")
@@ -1903,26 +1968,90 @@ def export_project(project_path, progress_cb=None, overrides=None):
         timeout=600,
     )
 
-    # Optional On-screen Text / Captions burn-in
+    # Optional On-screen Text / Captions burn-in (Unix LF only — never Windows CRLF tofu boxes! + true word-by-word reveal!)
     texts = [tx for tx in proj.get("texts", []) if not tx.get("disabled")]
     if texts:
         log(72, f"Rendering {len(texts)} text overlays...")
         dt_filters = []
+        txt_seq = 0
+
+        def _write_lf(fp, content):
+            # Strict Unix LF prevents Windows '\r' from rendering as tofu '□' boxes in FFmpeg drawtext!
+            clean = str(content).replace("\r\n", "\n").replace("\r", "\n")
+            with open(fp, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(clean)
+
+        def _emit_multiline_drawtext(base_tx, text_str, key_prefix):
+            """Emit one single-line drawtext per line (zero '\\n' chars -> zero FreeType '□' tofu boxes!)."""
+            lines_list = str(text_str).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if len(lines_list) <= 1:
+                tf = tmp_dir / f"txt_{key_prefix}.txt"
+                _write_lf(tf, _apply_letter_spacing(lines_list[0] if lines_list else "", base_tx.get("letter_spacing", 0)))
+                tf_esc = str(tf).replace("\\", "/").replace(":", "\\:")
+                dt_filters.append(_build_drawtext_filter(base_tx, tf_esc))
+                return
+            sz_px = int(base_tx.get("size", 46))
+            line_h = sz_px * 1.18
+            total_lines = len(lines_list)
+            yp_center = float(base_tx.get("y_pct", 0.5))
+            for li, ln_txt in enumerate(lines_list):
+                if not ln_txt.strip():
+                    continue
+                tf = tmp_dir / f"txt_{key_prefix}_l{li}.txt"
+                _write_lf(tf, _apply_letter_spacing(ln_txt, base_tx.get("letter_spacing", 0)))
+                tf_esc = str(tf).replace("\\", "/").replace(":", "\\:")
+                # Offset each line cleanly around y_pct without ever passing '\n' to FreeType!
+                y_off_px = (li - (total_lines - 1) * 0.5) * line_h
+                ln_tx = dict(base_tx, y_pct=yp_center + (y_off_px / max(1, H)))
+                dt_filters.append(_build_drawtext_filter(ln_tx, tf_esc))
+
         for ti, tx in enumerate(texts):
-            raw_txt = str(tx.get("text", ""))
-            if tx.get("uppercase"):
-                raw_txt = raw_txt.upper()
-            tf = tmp_dir / f"txt_{ti}.txt"
-            tf.write_text(_apply_letter_spacing(raw_txt, tx.get("letter_spacing", 0)), encoding="utf-8")
-            tf_esc = str(tf).replace("\\", "/").replace(":", "\\:")
-            dt_filters.append(_build_drawtext_filter(tx, tf_esc))
-        video_tx = tmp_dir / "video_text.mp4"
-        subprocess.run(
-            ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_only), "-vf", ",".join(dt_filters)] + enc_v + ["-movflags", "+faststart", str(video_tx)],
-            check=True,
-            timeout=1800,
-        )
-        video_only = video_tx
+            is_reveal = bool(tx.get("karaoke")) and str(tx.get("karaoke_style", "")).lower() == "reveal" and isinstance(tx.get("words"), list) and len(tx["words"]) > 0
+            if is_reveal:
+                words = tx["words"]
+                tx_end = float(tx.get("end", 4.0))
+                has_br = any(bool(w.get("br")) for w in words)
+                total_lines = 1 + sum(1 for w in words if w.get("br"))
+                for wi in range(len(words)):
+                    st_w = float(words[wi].get("s", tx.get("start", 0.0)))
+                    en_w = float(words[wi + 1].get("s", tx_end)) if wi + 1 < len(words) else tx_end
+                    if en_w <= st_w + 0.005:
+                        continue
+                    parts_w = []
+                    for k in range(wi + 1):
+                        w_txt = str(words[k].get("w", ""))
+                        if tx.get("uppercase"):
+                            w_txt = w_txt.upper()
+                        parts_w.append(w_txt)
+                        if words[k].get("br") and k < wi:
+                            parts_w.append("\n")
+                        elif k < wi:
+                            parts_w.append(" ")
+                    step_txt = "".join(parts_w)
+                    if has_br:
+                        cur_lines = step_txt.count("\n") + 1
+                        if cur_lines < total_lines:
+                            step_txt += "\n " * (total_lines - cur_lines)
+                    step_tx = dict(tx, start=st_w, end=en_w)
+                    _emit_multiline_drawtext(step_tx, step_txt, f"{ti}_{wi}")
+                    txt_seq += 1
+            else:
+                raw_txt = str(tx.get("text", ""))
+                if tx.get("uppercase"):
+                    raw_txt = raw_txt.upper()
+                _emit_multiline_drawtext(tx, raw_txt, f"{ti}")
+                txt_seq += 1
+
+        if dt_filters:
+            video_tx = tmp_dir / "video_text.mp4"
+            dt_fc_file = tmp_dir / "dt_filters.txt"
+            _write_lf(dt_fc_file, ",".join(dt_filters))
+            subprocess.run(
+                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(video_only), "-/filter:v", str(dt_fc_file)] + enc_v + ["-movflags", "+faststart", str(video_tx)],
+                check=True,
+                timeout=1800,
+            )
+            video_only = video_tx
 
     # Optional Brand logo / graphic watermarks (proj.get("graphics", []))
     raw_graphics = [g for g in (proj.get("graphics") or []) if isinstance(g, dict) and not g.get("disabled") and str(g.get("kind") or "").strip().lower() in ("logo", "watermark")]
@@ -2027,22 +2156,54 @@ def export_project(project_path, progress_cb=None, overrides=None):
                     vo_clean[a:b] = 0.0
                     if fn > 0 and a >= fn: vo_clean[a-fn:a] *= np.linspace(1,0,fn,dtype="float32")[:,None]
                     if fn > 0 and b+fn <= len(vo_clean): vo_clean[b:b+fn] *= np.linspace(0,1,fn,dtype="float32")[:,None]
-        ins_sorted = sorted([it for it in items if it["kind"] == "insert"], key=lambda x: x["exact_t0"])
-        vo_cursor, tl_cursor = 0.0, 0.0
-        fn_smooth, fn_edge = int(0.18*SR), int(0.02*SR)
-        for ins in ins_sorted:
-            chunk = vo_clean[int(vo_cursor*SR):min(len(vo_clean), int(ins["vo_at"]*SR))].copy()
-            fi = fn_edge if vo_cursor == 0.0 else fn_smooth
-            if len(chunk) > fi + fn_smooth:
-                chunk[:fi] *= np.linspace(0,1,fi,dtype="float32")[:,None]
-                chunk[-fn_smooth:] *= np.linspace(1,0,fn_smooth,dtype="float32")[:,None]
+        vo_clips_cfg = proj.get("vo_clips")
+        if isinstance(vo_clips_cfg, list):
+            vo_assembled = np.zeros((max(len(vo_clean), total_samples), 2), dtype="float32")
+            for vc in vo_clips_cfg:
+                if vc.get("disabled"):
+                    continue
+                v_in = max(0.0, float(vc.get("in", 0.0) or 0.0))
+                v_dur = max(0.0, float(vc.get("dur", 0.0) or 0.0))
+                v_st = max(0.0, float(vc.get("tl_start", 0.0) or 0.0))
+                if v_dur <= 0.01:
+                    continue
+                sa = int(v_in * SR)
+                sb = min(len(vo_clean), int((v_in + v_dur) * SR))
+                if sb <= sa:
+                    continue
+                seg = vo_clean[sa:sb].copy()
+                g_db = float(vc.get("gain_db", 0.0) or 0.0)
+                if abs(g_db) > 0.01:
+                    seg *= float(10.0 ** (g_db / 20.0))
+                fi_n = min(len(seg), max(0, int(float(vc.get("fade_in_s", 0.0) or 0.0) * SR)))
+                fo_n = min(len(seg), max(0, int(float(vc.get("fade_out_s", 0.0) or 0.0) * SR)))
+                if fi_n > 0:
+                    seg[:fi_n] *= np.linspace(0, 1, fi_n, dtype="float32")[:, None]
+                if fo_n > 0:
+                    seg[-fo_n:] *= np.linspace(1, 0, fo_n, dtype="float32")[:, None]
+                da = int(v_st * SR)
+                db = min(len(vo_assembled), da + len(seg))
+                if db > da:
+                    vo_assembled[da:db] += seg[:db - da]
+            n_copy = min(total_samples, len(vo_assembled))
+            vo_buf[:n_copy] = vo_assembled[:n_copy]
+        else:
+            ins_sorted = sorted([it for it in items if it["kind"] == "insert"], key=lambda x: x["exact_t0"])
+            vo_cursor, tl_cursor = 0.0, 0.0
+            fn_smooth, fn_edge = int(0.18*SR), int(0.02*SR)
+            for ins in ins_sorted:
+                chunk = vo_clean[int(vo_cursor*SR):min(len(vo_clean), int(ins["vo_at"]*SR))].copy()
+                fi = fn_edge if vo_cursor == 0.0 else fn_smooth
+                if len(chunk) > fi + fn_smooth:
+                    chunk[:fi] *= np.linspace(0,1,fi,dtype="float32")[:,None]
+                    chunk[-fn_smooth:] *= np.linspace(1,0,fn_smooth,dtype="float32")[:,None]
+                ds = int(tl_cursor*SR); de = min(total_samples, ds+len(chunk))
+                if de > ds: vo_buf[ds:de] += chunk[:de-ds]
+                vo_cursor = ins["vo_at"]; tl_cursor = ins["exact_t0"] + ins["exact_dur"]
+            chunk = vo_clean[int(vo_cursor*SR):].copy()
+            if len(chunk) > fn_smooth: chunk[:fn_smooth] *= np.linspace(0,1,fn_smooth,dtype="float32")[:,None]
             ds = int(tl_cursor*SR); de = min(total_samples, ds+len(chunk))
             if de > ds: vo_buf[ds:de] += chunk[:de-ds]
-            vo_cursor = ins["vo_at"]; tl_cursor = ins["exact_t0"] + ins["exact_dur"]
-        chunk = vo_clean[int(vo_cursor*SR):].copy()
-        if len(chunk) > fn_smooth: chunk[:fn_smooth] *= np.linspace(0,1,fn_smooth,dtype="float32")[:,None]
-        ds = int(tl_cursor*SR); de = min(total_samples, ds+len(chunk))
-        if de > ds: vo_buf[ds:de] += chunk[:de-ds]
 
     active_mask = np.sqrt(np.mean(vo_buf ** 2, axis=1)) > 0.01
     vo_active_rms = float(np.sqrt(np.mean(vo_buf[active_mask] ** 2) + 1e-12)) if np.any(active_mask) else 0.08
@@ -2225,12 +2386,14 @@ def export_audio_only(project_path, fmt="mp3", progress_cb=None, overrides=None)
     if has_vo and vo_len <= 0.01:
         vo_len = probe_media_duration(vo_wav)
 
-    music_clips = [x for x in proj.get("music_clips", []) if not x.get("disabled")]
-    sfx_clips = [x for x in proj.get("sfx_clips", []) if not x.get("disabled")]
+    muted_lanes = set(proj.get("muted_lanes") or [])
+    music_clips = [x for x in proj.get("music_clips", []) if not x.get("disabled") and (x.get("lane") or "aud_1") not in muted_lanes]
+    sfx_clips = [x for x in proj.get("sfx_clips", []) if not x.get("disabled") and (x.get("lane") or "aud_2") not in muted_lanes]
     max_mus_end = max((float(c.get("tl_start", 0.0)) + float(c.get("dur", 0.0)) for c in music_clips), default=0.0)
     max_sfx_end = max((float(c.get("tl_start", 0.0)) + float(c.get("dur", 0.0)) for c in sfx_clips), default=0.0)
+    max_vo_end = max((float(c.get("tl_start", 0.0)) + float(c.get("dur", 0.0)) for c in (proj.get("vo_clips") or []) if not c.get("disabled")), default=0.0)
     max_shot_end = max((float(s["end"]) for s in proj.get("shots", []) if not s.get("disabled") and s.get("end") is not None), default=0.0)
-    tot_dur = max(vo_len, max_mus_end, max_sfx_end, max_shot_end, 1.0)
+    tot_dur = max(vo_len, max_mus_end, max_sfx_end, max_vo_end, max_shot_end, 1.0)
 
     total_samples = max(SR, int(round(tot_dur * SR)))
     t_axis = np.arange(total_samples, dtype="float32") / SR
@@ -2253,9 +2416,40 @@ def export_audio_only(project_path, fmt="mp3", progress_cb=None, overrides=None)
         for tr in proj.get("transcript", []):
             if tr.get("cut"):
                 a, b = max(0, int(float(tr["start"])*SR)), min(len(yc), int(float(tr["end"])*SR))
-                if b > a: yc[a:b] = 0.0
-        n = min(total_samples, len(yc))
-        vo_buf[:n] = yc[:n]
+                if b > a:
+                    fn = min(int(0.025*SR), (b-a)//4)
+                    yc[a:b] = 0.0
+                    if fn > 0 and a >= fn: yc[a-fn:a] *= np.linspace(1, 0, fn, dtype="float32")[:, None]
+                    if fn > 0 and b+fn <= len(yc): yc[b:b+fn] *= np.linspace(0, 1, fn, dtype="float32")[:, None]
+        vo_clips_cfg = proj.get("vo_clips")
+        if isinstance(vo_clips_cfg, list):
+            for vc in vo_clips_cfg:
+                if vc.get("disabled"):
+                    continue
+                v_in = max(0.0, float(vc.get("in", 0.0) or 0.0))
+                v_dur = max(0.0, float(vc.get("dur", 0.0) or 0.0))
+                v_st = max(0.0, float(vc.get("tl_start", 0.0) or 0.0))
+                if v_dur <= 0.01:
+                    continue
+                sa, sb = int(v_in * SR), min(len(yc), int((v_in + v_dur) * SR))
+                if sb <= sa:
+                    continue
+                seg = yc[sa:sb].copy()
+                g_db = float(vc.get("gain_db", 0.0) or 0.0)
+                if abs(g_db) > 0.01:
+                    seg *= float(10.0 ** (g_db / 20.0))
+                fi_n = min(len(seg), max(0, int(float(vc.get("fade_in_s", 0.0) or 0.0) * SR)))
+                fo_n = min(len(seg), max(0, int(float(vc.get("fade_out_s", 0.0) or 0.0) * SR)))
+                if fi_n > 0:
+                    seg[:fi_n] *= np.linspace(0, 1, fi_n, dtype="float32")[:, None]
+                if fo_n > 0:
+                    seg[-fo_n:] *= np.linspace(1, 0, fo_n, dtype="float32")[:, None]
+                da, db = int(v_st * SR), min(total_samples, int(v_st * SR) + len(seg))
+                if db > da:
+                    vo_buf[da:db] += seg[:db - da]
+        else:
+            n = min(total_samples, len(yc))
+            vo_buf[:n] = yc[:n]
 
     active_mask = np.sqrt(np.mean(vo_buf ** 2, axis=1)) > 0.01
     vo_rms = float(np.sqrt(np.mean(vo_buf[active_mask] ** 2) + 1e-12)) if np.any(active_mask) else 0.08

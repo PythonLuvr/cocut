@@ -434,17 +434,32 @@ window.InspectorView = (() => {
       });
     }
     if (num) {
+      num.addEventListener('focus', () => { isInteracting = true; });
+      num.addEventListener('blur', () => { isInteracting = false; });
+      num.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); num.blur(); }
+      });
       num.addEventListener('input', e => {
-        const raw = e.target.value;
-        if (raw === '' || raw === '-') return;
-        const v = clamp(Number(raw), Number(num.min), Number(num.max));
-        if (Number.isFinite(v)) {
-          sync(v, num);
-          liveMutate(p => onCommit(p, v), reason);
+        const raw = e.target.value.trim();
+        if (raw === '' || raw === '-' || raw === '.' || raw === '-.') return;
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return;
+        const min = Number(num.min), max = Number(num.max);
+        // Only live-preview once typed digits fall in range so typing "1" -> "150" doesn't clamp to 10
+        if (n >= min && n <= max) {
+          sync(n, num);
+          liveMutate(p => onCommit(p, n), reason);
         }
       });
       num.addEventListener('change', e => {
-        const v = clamp(Number(e.target.value) || 0, Number(num.min), Number(num.max));
+        isInteracting = false;
+        const raw = e.target.value.trim();
+        const n = Number(raw);
+        if (raw === '' || !Number.isFinite(n)) {
+          num.value = rng ? rng.value : num.defaultValue;
+          return;
+        }
+        const v = clamp(n, Number(num.min), Number(num.max));
         sync(v, null);
         S.mutate(p => onCommit(p, v), reason, true);
       });
@@ -1028,15 +1043,81 @@ window.InspectorView = (() => {
           <button type="button" class="cap-al-btn ${s.flip_v ? 'active' : ''}" data-flip="flip_v" title="Flip Vertical">${ALIGN_SVGS.flip_v}</button>
         </div>
 
-        ${hasAnyKf ? `
-          <div class="cap-kf-ease-row">
-            <span class="cap-lbl">Ease</span>
-            <div class="cap-ease-chips">
-              ${Object.entries(S.KF_EASINGS || { linear:{label:'Linear'}, ease:{label:'Ease'}, ease_in:{label:'In'}, ease_out:{label:'Out'}, smooth:{label:'Smooth'}, hold:{label:'Hold'} }).map(([k, cfg]) =>
-                `<button type="button" class="cap-chip sm ${curKfEase === k ? 'active' : ''}" data-kf-ease="${k}" title="Keyframe interpolation: ${esc(cfg.label)}">${esc(cfg.label)}</button>`
-              ).join('')}
+        ${hasAnyKf ? (() => {
+          const propLabels = { scale_x: 'Scale', scale_y: 'Scale', pos_x: 'Pos', pos_y: 'Pos', rotate_deg: 'Rot', opacity: 'Opac' };
+          const byT = new Map();
+          for (const [prop, arr] of Object.entries(s.keyframes)) {
+            if (!Array.isArray(arr)) continue;
+            const lbl = propLabels[prop] || prop;
+            for (const kf of arr) {
+              if (!kf || !Number.isFinite(Number(kf.t))) continue;
+              const kt = S.round2(Number(kf.t));
+              if (!byT.has(kt)) byT.set(kt, new Set());
+              byT.get(kt).add(lbl);
+            }
+          }
+          const kfTimes = [...byT.entries()].sort((a, b) => a[0] - b[0]);
+          const rowsHtml = kfTimes.map(([kt, labels]) => {
+            const isAt = Math.abs(kt - localT) <= 0.08;
+            return `<div class="cap-kf-item ${isAt ? 'is-active' : ''}">
+              <button type="button" class="cap-kf-tc" data-kf-jump="${kt}" title="Jump to ${kt.toFixed(2)}s">${kt.toFixed(2)}s</button>
+              <span class="cap-kf-tags">${[...labels].join(' · ')}</span>
+              <button type="button" class="cap-kf-del" data-kf-del="${kt}" title="Delete keyframe @ ${kt.toFixed(2)}s">×</button>
+            </div>`;
+          }).join('');
+          return `
+            <div class="cap-kf-ease-row">
+              <span class="cap-lbl">Ease</span>
+              <div class="cap-ease-chips">
+                ${Object.entries(S.KF_EASINGS || { linear:{label:'Linear'}, ease:{label:'Ease'}, ease_in:{label:'In'}, ease_out:{label:'Out'}, smooth:{label:'Smooth'}, hold:{label:'Hold'}, custom:{label:'Custom'} }).map(([k, cfg]) =>
+                  `<button type="button" class="cap-chip sm ${curKfEase === k ? 'active' : ''}" data-kf-ease="${k}" title="Keyframe interpolation: ${esc(cfg.label)}">${esc(cfg.label)}</button>`
+                ).join('')}
+              </div>
             </div>
-          </div>` : ''}`;
+            ${(() => {
+              const bz = (Array.isArray(s.kf_bezier) && s.kf_bezier.length === 4) ? s.kf_bezier : [0.25, 0.1, 0.25, 1];
+              const gx = v => (14 + v * 152).toFixed(1);
+              const gy = v => (14 + (1 - v) * 86).toFixed(1);
+              const gyC = v => Math.max(6, Math.min(108, 14 + (1 - v) * 86)).toFixed(1);
+              const pts = [];
+              for (let i = 0; i <= 32; i++) {
+                const u = i / 32, mt = 1 - u;
+                const px = 3*mt*mt*u*bz[0] + 3*mt*u*u*bz[2] + u*u*u;
+                const py = 3*mt*mt*u*bz[1] + 3*mt*u*u*bz[3] + u*u*u;
+                pts.push(`${gx(px)},${gy(py)}`);
+              }
+              const presets = S.BEZIER_PRESETS || [];
+              return `<div class="oc-bezier-wrap" id="oc-bezier-editor" data-clip-id="${esc(s.id)}">
+                <div class="oc-bezier-hdr">
+                  <span>Curve Graph</span>
+                  <span class="oc-bezier-coords" id="oc-bz-readout">(${bz.map(v => v.toFixed(2)).join(', ')})</span>
+                </div>
+                <svg class="oc-bezier-svg" id="oc-bz-svg" viewBox="0 0 180 114">
+                  <line x1="${gx(0)}" y1="${gy(0)}" x2="${gx(1)}" y2="${gy(1)}" stroke="rgba(255,255,255,0.09)" stroke-width="1" stroke-dasharray="3 3"/>
+                  <line id="oc-bz-l1" x1="${gx(0)}" y1="${gy(0)}" x2="${gx(bz[0])}" y2="${gyC(bz[1])}" stroke="rgba(56,189,248,0.45)" stroke-width="1.2"/>
+                  <line id="oc-bz-l2" x1="${gx(1)}" y1="${gy(1)}" x2="${gx(bz[2])}" y2="${gyC(bz[3])}" stroke="rgba(56,189,248,0.45)" stroke-width="1.2"/>
+                  <path id="oc-bz-path" d="M${pts.join('L')}" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round"/>
+                  <circle cx="${gx(0)}" cy="${gy(0)}" r="2.6" fill="rgba(255,255,255,0.35)"/>
+                  <circle cx="${gx(1)}" cy="${gy(1)}" r="2.6" fill="rgba(255,255,255,0.35)"/>
+                  <circle id="oc-bz-c1" data-handle="c1" cx="${gx(bz[0])}" cy="${gyC(bz[1])}" r="5" fill="#0ea5e9" stroke="#f4f4f5" stroke-width="1.2" style="cursor:grab"/>
+                  <circle id="oc-bz-c2" data-handle="c2" cx="${gx(bz[2])}" cy="${gyC(bz[3])}" r="5" fill="#0ea5e9" stroke="#f4f4f5" stroke-width="1.2" style="cursor:grab"/>
+                </svg>
+                <div class="oc-bezier-presets">
+                  ${presets.map(bp => {
+                    const eq = bp.value.every((val, idx) => Math.abs(val - bz[idx]) < 0.03);
+                    return `<button type="button" class="oc-bezier-preset ${eq ? 'active' : ''}" data-bz-preset="${bp.value.join(',')}" data-bz-lbl="${esc(bp.label)}">${esc(bp.label)}</button>`;
+                  }).join('')}
+                </div>
+              </div>`;
+            })()}
+            <div class="cap-kf-list-wrap">
+              <div class="cap-kf-list-hdr">
+                <span>Keyframes (${kfTimes.length})</span>
+                <button type="button" class="cap-link-btn cap-kf-clear" id="btn-kf-clear-all" title="Delete all keyframes from this clip">Clear All</button>
+              </div>
+              <div class="cap-kf-list">${rowsHtml}</div>
+            </div>`;
+        })() : ''}`;
 
       const blendHtml = `
         <div class="cap-row">
@@ -1389,6 +1470,86 @@ window.InspectorView = (() => {
       inspEl.querySelectorAll('[data-kf-ease]').forEach(btn => {
         btn.addEventListener('click', () => S.setClipKeyframeEase?.(s.id, 'shot', btn.dataset.kfEase));
       });
+      // OpenCut interactive Cubic-Bezier Graph Editor
+      inspEl.querySelectorAll('[data-bz-preset]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const vals = btn.dataset.bzPreset.split(',').map(Number);
+          if (vals.length === 4) S.setClipKeyframeBezier?.(s.id, 'shot', vals, btn.dataset.bzLbl);
+        });
+      });
+      (() => {
+        const svg = inspEl.querySelector('#oc-bz-svg');
+        if (!svg) return;
+        const c1El = svg.querySelector('#oc-bz-c1'), c2El = svg.querySelector('#oc-bz-c2');
+        const l1El = svg.querySelector('#oc-bz-l1'), l2El = svg.querySelector('#oc-bz-l2');
+        const pathEl = svg.querySelector('#oc-bz-path');
+        const roEl = inspEl.querySelector('#oc-bz-readout');
+        let cur = (Array.isArray(s.kf_bezier) && s.kf_bezier.length === 4) ? [...s.kf_bezier] : [0.25, 0.1, 0.25, 1];
+        let active = null;
+        const gx = v => 14 + v * 152;
+        const gy = v => 14 + (1 - v) * 86;
+        const gyC = v => Math.max(6, Math.min(108, gy(v)));
+        const paint = (b) => {
+          const pts = [];
+          for (let i = 0; i <= 32; i++) {
+            const u = i / 32, mt = 1 - u;
+            const px = 3*mt*mt*u*b[0] + 3*mt*u*u*b[2] + u*u*u;
+            const py = 3*mt*mt*u*b[1] + 3*mt*u*u*b[3] + u*u*u;
+            pts.push(`${gx(px).toFixed(1)},${gy(py).toFixed(1)}`);
+          }
+          pathEl.setAttribute('d', `M${pts.join('L')}`);
+          c1El.setAttribute('cx', gx(b[0]).toFixed(1)); c1El.setAttribute('cy', gyC(b[1]).toFixed(1));
+          c2El.setAttribute('cx', gx(b[2]).toFixed(1)); c2El.setAttribute('cy', gyC(b[3]).toFixed(1));
+          l1El.setAttribute('x2', gx(b[0]).toFixed(1)); l1El.setAttribute('y2', gyC(b[1]).toFixed(1));
+          l2El.setAttribute('x2', gx(b[2]).toFixed(1)); l2El.setAttribute('y2', gyC(b[3]).toFixed(1));
+          if (roEl) roEl.textContent = `(${b.map(v => v.toFixed(2)).join(', ')})`;
+        };
+        const onMove = e => {
+          if (!active) return;
+          const r = svg.getBoundingClientRect();
+          const sx = ((e.clientX - r.left) / r.width) * 180;
+          const sy = ((e.clientY - r.top) / r.height) * 114;
+          const nx = Math.max(0, Math.min(1, (sx - 14) / 152));
+          let ny = Math.max(-0.5, Math.min(1.5, 1 - (sy - 14) / 86));
+          if (!e.shiftKey) {
+            if (Math.abs(ny) < 0.06) ny = 0;
+            else if (Math.abs(ny - 1) < 0.06) ny = 1;
+          }
+          if (active === 'c1') { cur[0] = nx; cur[1] = ny; }
+          else { cur[2] = nx; cur[3] = ny; }
+          paint(cur);
+        };
+        const onUp = () => {
+          if (!active) return;
+          active = null;
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          S.setClipKeyframeBezier?.(s.id, 'shot', cur);
+        };
+        [c1El, c2El].forEach(el => {
+          el?.addEventListener('pointerdown', e => {
+            e.preventDefault(); e.stopPropagation();
+            active = el.dataset.handle;
+            window.addEventListener('pointermove', onMove);
+            window.addEventListener('pointerup', onUp);
+          });
+        });
+      })();
+      inspEl.querySelectorAll('[data-kf-jump]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const kt = Number(btn.dataset.kfJump);
+          if (Number.isFinite(kt)) window.PreviewEngine?.seek?.(S.round2((s.at || 0) + kt));
+        });
+      });
+      inspEl.querySelectorAll('[data-kf-del]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const kt = Number(btn.dataset.kfDel);
+          if (Number.isFinite(kt)) S.deleteClipKeyframeAt?.(s.id, 'shot', kt);
+        });
+      });
+      document.getElementById('btn-kf-clear-all')?.addEventListener('click', () => {
+        S.clearClipKeyframes?.(s.id, 'shot');
+      });
 
       document.getElementById('btn-tf-reset')?.addEventListener('click', () => {
         if (typeof S.resetClipTransform === 'function') {
@@ -1443,17 +1604,30 @@ window.InspectorView = (() => {
       const wirePosNum = (id, key, legacyKey) => {
         const el = document.getElementById(id);
         if (!el) return;
+        el.addEventListener('focus', () => { isInteracting = true; });
+        el.addEventListener('blur', () => { isInteracting = false; });
+        el.addEventListener('keydown', e => {
+          if (e.key === 'Enter') { e.preventDefault(); el.blur(); }
+        });
         el.addEventListener('input', e => {
-          if (e.target.value === '' || e.target.value === '-') return;
-          const v = clamp(Number(e.target.value), -100, 100);
-          if (Number.isFinite(v)) liveMutate(p => {
+          const raw = e.target.value.trim();
+          if (raw === '' || raw === '-' || raw === '.' || raw === '-.') return;
+          const n = Number(raw);
+          if (Number.isFinite(n) && n >= -100 && n <= 100) liveMutate(p => {
             const sh = getShot(p); if (!sh) return;
-            sh[key] = +(v / 100).toFixed(3);
+            sh[key] = +(n / 100).toFixed(3);
             delete sh[legacyKey];
           });
         });
         el.addEventListener('change', e => {
-          const v = clamp(Number(e.target.value) || 0, -100, 100);
+          isInteracting = false;
+          const raw = e.target.value.trim();
+          const n = Number(raw);
+          if (raw === '' || !Number.isFinite(n)) {
+            el.value = el.defaultValue;
+            return;
+          }
+          const v = clamp(n, -100, 100);
           el.value = v;
           S.mutate(p => {
             const sh = getShot(p); if (!sh) return;
@@ -1985,6 +2159,7 @@ window.InspectorView = (() => {
       <div class="cap-row">
         <span class="cap-lbl">Style</span>
         <select id="tx-kar-style" class="clean-sel cap-sel">
+          <option value="reveal" ${karaokeStyle === 'reveal' ? 'selected' : ''}>Word Reveal</option>
           <option value="highlight" ${karaokeStyle === 'highlight' ? 'selected' : ''}>Highlight</option>
           <option value="pop" ${karaokeStyle === 'pop' ? 'selected' : ''}>Pop</option>
         </select>
@@ -2024,15 +2199,23 @@ window.InspectorView = (() => {
         <div class="cap-row">
           <span class="cap-lbl">Font</span>
           <select id="tx-font" class="clean-sel cap-sel">
-            ${['Inter', 'Fraunces', 'IBM Plex Mono', 'Georgia', 'Impact'].map(f =>
-              `<option value="${f}" ${font === f ? 'selected' : ''}>${f}</option>`
-            ).join('')}
+            ${[
+              ["'Montserrat', 'Arial Black', sans-serif", 'Montserrat'],
+              ['Inter', 'Inter'],
+              ['Fraunces', 'Fraunces'],
+              ['IBM Plex Mono', 'IBM Plex Mono'],
+              ['Georgia', 'Georgia'],
+              ['Impact', 'Impact'],
+            ].map(([val, lbl]) => {
+              const selF = font.toLowerCase().includes(lbl.toLowerCase());
+              return `<option value="${esc(val)}" ${selF ? 'selected' : ''}>${lbl}</option>`;
+            }).join('')}
           </select>
         </div>
         <div class="cap-row">
           <span class="cap-lbl">Size</span>
-          <input id="tx-sz" class="cap-rng" type="range" min="16" max="120" step="1" value="${size}">
-          <span class="val cap-val">${size}</span>
+          <input id="tx-sz" class="cap-rng" type="range" min="14" max="200" step="1" value="${size}">
+          <input id="tx-sz-num" class="cap-num" type="number" min="14" max="220" step="1" value="${size}" style="width:54px">
         </div>
         <div class="cap-row">
           <span class="cap-lbl">Style</span>
@@ -2101,11 +2284,55 @@ window.InspectorView = (() => {
 
     wireCollapsible(inspEl);
     const getTx = p => (p.texts || []).find(x => x.id === tx.id);
+    const syncTextAndWords = (t, rawStr) => {
+      t.text = rawStr;
+      if (Array.isArray(t.words) && t.words.length) {
+        const lines = String(rawStr || '').split('\n');
+        const tokens = [];
+        lines.forEach((ln, li) => {
+          const ws = ln.trim().split(/\s+/).filter(Boolean);
+          ws.forEach((w, wi) => tokens.push({ w, br: (wi === ws.length - 1 && li < lines.length - 1) }));
+        });
+        const oldWords = t.words;
+        if (tokens.length === oldWords.length) {
+          // Same word count: preserve exact millisecond VO sync timestamps!
+          t.words = tokens.map((tk, i) => ({
+            ...oldWords[i],
+            w: tk.w,
+            ...(tk.br ? { br: true } : { br: undefined }),
+          }));
+        } else if (tokens.length > 0) {
+          const s0 = Number(t.start || 0), e0 = Math.max(s0 + 0.1, Number(t.end || s0 + 2));
+          const step = (e0 - s0) / tokens.length;
+          t.words = tokens.map((tk, i) => ({
+            w: tk.w,
+            s: +(s0 + i * step).toFixed(3),
+            e: +(s0 + (i + 1) * step).toFixed(3),
+            ...(tk.br ? { br: true } : {}),
+          }));
+        } else {
+          t.words = [];
+        }
+      }
+    };
     const txtEl = document.getElementById('tx-txt');
-    txtEl?.addEventListener('input', e => liveMutate(p => { const t = getTx(p); if (t) t.text = e.target.value; }));
-    txtEl?.addEventListener('change', e => S.mutate(p => { const t = getTx(p); if (t) t.text = e.target.value; }, 'edit', true));
+    txtEl?.addEventListener('input', e => liveMutate(p => { const t = getTx(p); if (t) syncTextAndWords(t, e.target.value); }));
+    txtEl?.addEventListener('change', e => S.mutate(p => { const t = getTx(p); if (t) syncTextAndWords(t, e.target.value); }, 'edit', true));
     document.getElementById('tx-font')?.addEventListener('change', e => S.mutate(p => { const t = getTx(p); if (t) { t.font_family = e.target.value; t.font = e.target.value; } }, 'edit'));
-    bindLiveRange('tx-sz', (v, el) => { el.nextElementSibling.textContent = v; }, (p, v) => { const t = getTx(p); if (t) t.size = v; });
+    const szNumEl = document.getElementById('tx-sz-num');
+    const szRngEl = document.getElementById('tx-sz');
+    bindLiveRange('tx-sz', (v) => { if (szNumEl) szNumEl.value = v; }, (p, v) => { const t = getTx(p); if (t) t.size = v; });
+    szNumEl?.addEventListener('input', e => {
+      const v = clamp(Number(e.target.value) || 46, 14, 220);
+      if (szRngEl) szRngEl.value = Math.min(200, v);
+      liveMutate(p => { const t = getTx(p); if (t) t.size = v; });
+    });
+    szNumEl?.addEventListener('change', e => {
+      const v = clamp(Number(e.target.value) || 46, 14, 220);
+      e.target.value = v;
+      if (szRngEl) szRngEl.value = Math.min(200, v);
+      S.mutate(p => { const t = getTx(p); if (t) t.size = v; }, 'edit', true);
+    });
     document.getElementById('tx-bold')?.addEventListener('click', () => S.mutate(p => { const t = getTx(p); if (t) t.bold = !t.bold; }, 'edit'));
     document.getElementById('tx-ital')?.addEventListener('click', () => S.mutate(p => { const t = getTx(p); if (t) t.italic = !t.italic; }, 'edit'));
     document.getElementById('tx-upper')?.addEventListener('click', () => S.mutate(p => { const t = getTx(p); if (t) t.uppercase = !t.uppercase; }, 'edit'));
@@ -2163,8 +2390,18 @@ window.InspectorView = (() => {
     document.getElementById('tx-shadow')?.addEventListener('change', e => S.mutate(p => { const t = getTx(p); if (t) t.shadow = e.target.checked; }, 'edit'));
     document.getElementById('tx-anin')?.addEventListener('change', e => S.mutate(p => { const t = getTx(p); if (t) t.anim_in = e.target.value; }, 'edit'));
     document.getElementById('tx-anout')?.addEventListener('change', e => S.mutate(p => { const t = getTx(p); if (t) t.anim_out = e.target.value; }, 'edit'));
-    document.getElementById('tx-s')?.addEventListener('change', e => S.mutate(p => { const t = getTx(p); if (t) t.start = S.round2(Number(e.target.value)); }, 'edit'));
-    document.getElementById('tx-e')?.addEventListener('change', e => S.mutate(p => { const t = getTx(p); if (t) t.end = S.round2(Number(e.target.value)); }, 'edit'));
+    const bindSafe = (id, min, apply) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('change', e => {
+        const raw = String(e.target.value ?? '').trim(), n = Number(raw);
+        if (raw === '' || !Number.isFinite(n)) { e.target.value = e.target.defaultValue; return; }
+        const v = S.round2(Math.max(min, n)); e.target.defaultValue = String(v); e.target.value = String(v);
+        S.mutate(p => { const t = getTx(p); if (t) apply(t, v); }, 'edit');
+      });
+    };
+    bindSafe('tx-s', 0, (t, v) => { t.start = v; });
+    bindSafe('tx-e', 0.2, (t, v) => { t.end = v; });
     document.getElementById('btn-note-tx')?.addEventListener('click', () => window.AppActions.addMarkerAtPlayhead());
     document.getElementById('btn-del-tx')?.addEventListener('click', () => {
       S.mutate(p => {
@@ -2177,10 +2414,14 @@ window.InspectorView = (() => {
 
   // ---------- PiP Webcam Overlay Inspector ----------
   function renderPipInspector(proj, pip) {
-    const scalePct = Math.round((pip.scale ?? (proj.pip_style?.w_pct || 0.233)) * 100);
+    const ps = proj.pip_style || { x_pct: 0.749, y_pct: 0.031, w_pct: 0.233, h_pct: 0.233, border_px: 0, border_color: '#f6f4ee', radius: 0 };
+    const effW = (pip.w_pct !== undefined && pip.w_pct !== null && Number.isFinite(Number(pip.w_pct))) ? Number(pip.w_pct) : Number(ps.w_pct || 0.233);
+    const effH = (pip.h_pct !== undefined && pip.h_pct !== null && Number.isFinite(Number(pip.h_pct))) ? Number(pip.h_pct) : Number(ps.h_pct || effW);
+    const aspect = effH / Math.max(0.01, effW);
+    const scalePct = Math.round(effW * 100);
     const opacityPct = Math.round((pip.opacity ?? 1) * 100);
-    const borderPx = pip.border_px ?? proj.pip_style?.border_px ?? 0;
-    const radiusPx = pip.radius ?? 0;
+    const borderPx = pip.border_px ?? ps.border_px ?? 0;
+    const radiusPx = pip.radius ?? ps.radius ?? 0;
     const flipH = !!pip.flip_h;
     const mask = pip.mask || 'none';
 
@@ -2194,7 +2435,7 @@ window.InspectorView = (() => {
         <button type="button" class="btn-soft" id="btn-snap-pip">Snap to Cuts</button>
       </div>
       <div class="cap-sec">
-        <div class="cap-hdr"><span class="cap-hdr-lbl">Appearance</span></div>
+        <div class="cap-hdr"><span class="cap-hdr-lbl">Appearance (This Clip)</span></div>
         <div class="cap-row"><span class="cap-lbl">Scale</span><input id="pp-sc" class="cap-rng" type="range" min="10" max="60" step="1" value="${scalePct}"><span class="val cap-val">${scalePct}%</span></div>
         <div class="cap-row"><span class="cap-lbl">Opacity</span><input id="pp-op" class="cap-rng" type="range" min="0" max="100" step="1" value="${opacityPct}"><span class="val cap-val">${opacityPct}%</span></div>
         <div class="cap-row"><span class="cap-lbl">Border</span><input id="pp-bdr" class="cap-rng" type="range" min="0" max="12" step="1" value="${borderPx}"><span class="val cap-val">${borderPx}px</span></div>
@@ -2203,6 +2444,15 @@ window.InspectorView = (() => {
           <span>Flip Horizontal</span>
           <input id="pp-fliph" type="checkbox" class="cap-switch" ${flipH ? 'checked' : ''}>
         </label>
+        <div class="cap-hdr" style="margin-top:4px"><span class="cap-hdr-lbl">Position</span></div>
+        <div class="cap-grid-3">
+          <button type="button" class="cap-chip" data-pp-pos="tl">Top Left</button>
+          <button type="button" class="cap-chip" data-pp-pos="tr">Top Right</button>
+          <button type="button" class="cap-chip" data-pp-pos="center">Center</button>
+          <button type="button" class="cap-chip" data-pp-pos="bl">Bot Left</button>
+          <button type="button" class="cap-chip" data-pp-pos="br">Bot Right</button>
+          <button type="button" class="cap-chip" id="btn-pp-reset">Reset</button>
+        </div>
         <div class="cap-hdr" style="margin-top:4px"><span class="cap-hdr-lbl">Mask</span></div>
         <div class="cap-grid-3">
           ${[['none', 'None'], ['circle', 'Circle'], ['rounded', 'Rounded']].map(([k, lbl]) =>
@@ -2218,17 +2468,57 @@ window.InspectorView = (() => {
       </div>`;
 
     const getPip = p => p.pip_windows.find(x => x.id === pip.id);
-    document.getElementById('pp-s')?.addEventListener('change', e => S.mutate(p => { const x = getPip(p); if (x) x.vo_s = S.round2(Number(e.target.value)); }, 'edit'));
-    document.getElementById('pp-e')?.addEventListener('change', e => S.mutate(p => { const x = getPip(p); if (x) x.vo_e = S.round2(Number(e.target.value)); }, 'edit'));
+    const bindSafePip = (id, min, apply) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('change', e => {
+        const raw = String(e.target.value ?? '').trim(), n = Number(raw);
+        if (raw === '' || !Number.isFinite(n)) { e.target.value = e.target.defaultValue; return; }
+        const v = S.round2(Math.max(min, n)); e.target.defaultValue = String(v); e.target.value = String(v);
+        S.mutate(p => { const x = getPip(p); if (x) apply(x, v); }, 'edit');
+      });
+    };
+    bindSafePip('pp-s', 0, (x, v) => { x.vo_s = v; });
+    bindSafePip('pp-e', 0.2, (x, v) => { x.vo_e = v; });
     document.getElementById('btn-snap-pip')?.addEventListener('click', () => {
       const bs = S.getShotBoundaries(), near = t => bs.reduce((a, b) => Math.abs(b - t) < Math.abs(a - t) ? b : a, bs[0]);
       S.mutate(p => { const x = getPip(p); if (x) { x.vo_s = near(x.vo_s); x.vo_e = near(x.vo_e); } }, 'edit');
     });
-    bindLiveRange('pp-sc', (v, el) => { el.nextElementSibling.textContent = v + '%'; }, (p, v) => { const x = getPip(p); if (x) x.scale = +(v / 100).toFixed(3); }, 'pip_style');
+    bindLiveRange('pp-sc', (v, el) => { el.nextElementSibling.textContent = v + '%'; }, (p, v) => {
+      const x = getPip(p); if (!x) return;
+      const gPs = p.pip_style || ps;
+      const nw = Math.max(0.10, Math.min(0.60, +(v / 100).toFixed(4)));
+      const nh = Math.min(0.75, +(nw * aspect).toFixed(4));
+      const cx = (x.x_pct !== undefined && x.x_pct !== null) ? Number(x.x_pct) : Number(gPs.x_pct ?? 0.749);
+      const cy = (x.y_pct !== undefined && x.y_pct !== null) ? Number(x.y_pct) : Number(gPs.y_pct ?? 0.031);
+      x.w_pct = nw;
+      x.h_pct = nh;
+      x.x_pct = Math.max(0, Math.min(+(1 - nw).toFixed(4), +cx.toFixed(4)));
+      x.y_pct = Math.max(0, Math.min(+(1 - nh).toFixed(4), +cy.toFixed(4)));
+      delete x.scale;
+    }, 'pip_style');
     bindLiveRange('pp-op', (v, el) => { el.nextElementSibling.textContent = v + '%'; }, (p, v) => { const x = getPip(p); if (x) x.opacity = +(v / 100).toFixed(2); }, 'pip_style');
     bindLiveRange('pp-bdr', (v, el) => { el.nextElementSibling.textContent = v + 'px'; }, (p, v) => { const x = getPip(p); if (x) x.border_px = v; }, 'pip_style');
     bindLiveRange('pp-rad', (v, el) => { el.nextElementSibling.textContent = v + 'px'; }, (p, v) => { const x = getPip(p); if (x) x.radius = v; }, 'pip_style');
     document.getElementById('pp-fliph')?.addEventListener('change', e => S.mutate(p => { const x = getPip(p); if (x) x.flip_h = e.target.checked; }, 'pip_style'));
+    inspEl.querySelectorAll('[data-pp-pos]').forEach(btn => {
+      btn.addEventListener('click', () => S.mutate(p => {
+        const x = getPip(p); if (!x) return;
+        const gPs = p.pip_style || ps;
+        const w = (x.w_pct !== undefined && x.w_pct !== null) ? Number(x.w_pct) : Number(gPs.w_pct || 0.233);
+        const h = (x.h_pct !== undefined && x.h_pct !== null) ? Number(x.h_pct) : Number(gPs.h_pct || w);
+        const pos = btn.dataset.ppPos;
+        if (pos === 'tl') { x.x_pct = 0.018; x.y_pct = 0.031; }
+        else if (pos === 'tr') { x.x_pct = +(1 - w - 0.018).toFixed(4); x.y_pct = 0.031; }
+        else if (pos === 'bl') { x.x_pct = 0.018; x.y_pct = +(1 - h - 0.035).toFixed(4); }
+        else if (pos === 'br') { x.x_pct = +(1 - w - 0.018).toFixed(4); x.y_pct = +(1 - h - 0.035).toFixed(4); }
+        else if (pos === 'center') { x.x_pct = +((1 - w) / 2).toFixed(4); x.y_pct = +((1 - h) / 2).toFixed(4); }
+      }, 'pip_style'));
+    });
+    document.getElementById('btn-pp-reset')?.addEventListener('click', () => S.mutate(p => {
+      const x = getPip(p); if (!x) return;
+      delete x.x_pct; delete x.y_pct; delete x.w_pct; delete x.h_pct; delete x.scale;
+    }, 'pip_style'));
     inspEl.querySelectorAll('[data-pp-mask]').forEach(btn => {
       btn.addEventListener('click', () => S.mutate(p => { const x = getPip(p); if (x) x.mask = btn.dataset.ppMask; }, 'pip_style'));
     });
@@ -2441,8 +2731,18 @@ window.InspectorView = (() => {
           <div class="row-btns"><button class="btn-cyan-soft" id="btn-note-ins">AI Note</button><button class="btn-danger" id="btn-del-ins">Delete</button></div>
         </div>`;
       const iv = document.getElementById('ins-vid'); iv.addEventListener('loadedmetadata', () => { iv.currentTime = ins.in; });
-      document.getElementById('in-src').addEventListener('change', e => S.mutate(p => { p.inserts.find(x => x.id === ins.id).in = S.round2(Number(e.target.value)); }, 'edit'));
-      document.getElementById('in-dur').addEventListener('change', e => S.mutate(p => { p.inserts.find(x => x.id === ins.id).dur = S.round2(Number(e.target.value)); }, 'edit'));
+      const bindSafeIns = (id, min, apply) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('change', e => {
+          const raw = String(e.target.value ?? '').trim(), n = Number(raw);
+          if (raw === '' || !Number.isFinite(n)) { e.target.value = e.target.defaultValue; return; }
+          const v = S.round2(Math.max(min, n)); e.target.defaultValue = String(v); e.target.value = String(v);
+          S.mutate(p => { const c = p.inserts.find(x => x.id === ins.id); if (c) apply(c, v); }, 'edit');
+        });
+      };
+      bindSafeIns('in-src', 0, (c, v) => { c.in = v; });
+      bindSafeIns('in-dur', 0.2, (c, v) => { c.dur = v; });
       bindLiveRange('in-fi', (v, el) => { el.nextElementSibling.textContent = v.toFixed(2) + 's'; }, (p, v) => { p.inserts.find(x => x.id === ins.id).fade_in_s = v; });
       bindLiveRange('in-fo', (v, el) => { el.nextElementSibling.textContent = v.toFixed(2) + 's'; }, (p, v) => { p.inserts.find(x => x.id === ins.id).fade_out_s = v; });
       bindLiveRange('in-g', (v, el) => { el.nextElementSibling.textContent = v.toFixed(1) + 'dB'; }, (p, v) => { p.inserts.find(x => x.id === ins.id).gain_db = v; });
@@ -2457,30 +2757,55 @@ window.InspectorView = (() => {
       return;
     }
 
-    if (sel.type === 'music' || sel.type === 'sfx') {
-      const arrKey = sel.type === 'music' ? 'music_clips' : 'sfx_clips';
+    if (sel.type === 'music' || sel.type === 'sfx' || sel.type === 'vo') {
+      const arrKey = sel.type === 'music' ? 'music_clips' : (sel.type === 'vo' ? 'vo_clips' : 'sfx_clips');
       const mc = (proj[arrKey] || []).find(x => x.id === sel.id);
       if (!mc) { S.clearSelection(); renderInspector(); return; }
+      const isVo = sel.type === 'vo';
+      const titleLabel = isVo ? (mc.label || clean(mc.src || proj.meta?.vo_path || 'Voiceover')) : clean(mc.src);
+      const defFi = isVo ? 0 : 1.5;
+      const defFo = isVo ? 0 : 2.0;
       inspEl.innerHTML = `
         <div class="sec">
-          <div class="sec-title"><span title="${esc(clean(mc.src))}">${esc(clean(mc.src))}</span><span class="cap-tc">${mc.dur.toFixed(1)}s</span></div>
+          <div class="sec-title"><span title="${esc(titleLabel)}">${esc(titleLabel)}</span><span class="cap-tc">${Number(mc.dur || 0).toFixed(2)}s</span></div>
           <div class="cap-grid-2">
-            <label class="cap-mini-field"><span>Start (s)</span><input id="mc-st" class="cap-num full" type="number" step="0.2" value="${mc.tl_start.toFixed(1)}"></label>
-            <label class="cap-mini-field"><span>Dur (s)</span><input id="mc-dur" class="cap-num full" type="number" step="0.2" value="${mc.dur.toFixed(1)}"></label>
+            <label class="cap-mini-field"><span>Start (s)</span><input id="mc-st" class="cap-num full" type="number" step="0.1" value="${Number(mc.tl_start || 0).toFixed(2)}"></label>
+            <label class="cap-mini-field"><span>Dur (s)</span><input id="mc-dur" class="cap-num full" type="number" step="0.1" value="${Number(mc.dur || 0).toFixed(2)}"></label>
           </div>
+          ${isVo ? `
+          <div class="cap-grid-2">
+            <label class="cap-mini-field"><span>In (s)</span><input id="mc-in" class="cap-num full" type="number" step="0.1" min="0" value="${Number(mc.in || 0).toFixed(2)}"></label>
+            <label class="cap-mini-field"><span>Enabled</span><input id="mc-en" type="checkbox" ${mc.disabled ? '' : 'checked'}></label>
+          </div>
+          ` : ''}
           <div class="row"><span>Level</span><input id="mc-g" type="range" min="-24" max="12" step="0.5" value="${mc.gain_db || 0}"><span class="val">${(mc.gain_db || 0).toFixed(1)}dB</span></div>
-          ${sel.type === 'music' ? `
-            <div class="row"><span>Fade in</span><input id="mc-fi" type="range" min="0" max="8" step="0.2" value="${mc.fade_in_s ?? 1.5}"><span class="val">${(mc.fade_in_s ?? 1.5).toFixed(1)}s</span></div>
-            <div class="row"><span>Fade out</span><input id="mc-fo" type="range" min="0" max="8" step="0.2" value="${mc.fade_out_s ?? 2.0}"><span class="val">${(mc.fade_out_s ?? 2.0).toFixed(1)}s</span></div>
-            <button class="btn-soft" id="btn-norm-mc">Auto-normalize to Voice</button>
+          ${(sel.type === 'music' || isVo) ? `
+            <div class="row"><span>Fade in</span><input id="mc-fi" type="range" min="0" max="8" step="0.1" value="${mc.fade_in_s ?? defFi}"><span class="val">${(mc.fade_in_s ?? defFi).toFixed(1)}s</span></div>
+            <div class="row"><span>Fade out</span><input id="mc-fo" type="range" min="0" max="8" step="0.1" value="${mc.fade_out_s ?? defFo}"><span class="val">${(mc.fade_out_s ?? defFo).toFixed(1)}s</span></div>
+            ${sel.type === 'music' ? `<button class="btn-soft" id="btn-norm-mc">Auto-normalize to Voice</button>` : ''}
           ` : ''}
           <div class="row-btns"><button class="btn-cyan-soft" id="btn-note-mc">AI Note</button><button class="btn-danger" id="btn-del-mc">Remove</button></div>
         </div>`;
-      document.getElementById('mc-st').addEventListener('change', e => S.mutate(p => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) c.tl_start = Number(e.target.value); }, 'edit'));
-      document.getElementById('mc-dur').addEventListener('change', e => S.mutate(p => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) c.dur = Number(e.target.value); }, 'edit'));
+      const safeBindNum = (id, min, apply) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.addEventListener('change', e => {
+          const raw = String(e.target.value ?? '').trim();
+          const n = Number(raw);
+          if (raw === '' || !Number.isFinite(n)) { e.target.value = e.target.defaultValue; return; }
+          const v = S.round2(Math.max(min, n));
+          e.target.defaultValue = String(v);
+          e.target.value = String(v);
+          S.mutate(p => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) apply(c, v); }, 'edit');
+        });
+      };
+      safeBindNum('mc-st', 0, (c, v) => { c.tl_start = v; });
+      safeBindNum('mc-dur', 0.2, (c, v) => { c.dur = v; });
+      safeBindNum('mc-in', 0, (c, v) => { c.in = v; });
+      document.getElementById('mc-en')?.addEventListener('change', e => S.mutate(p => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) c.disabled = !e.target.checked; }, 'edit'));
       bindLiveRange('mc-g', (v, el) => { el.nextElementSibling.textContent = v.toFixed(1) + 'dB'; }, (p, v) => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) c.gain_db = v; }, 'mixer');
-      bindLiveRange('mc-fi', (v, el) => { el.nextElementSibling.textContent = v.toFixed(1) + 's'; }, (p, v) => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) c.fade_in_s = v; });
-      bindLiveRange('mc-fo', (v, el) => { el.nextElementSibling.textContent = v.toFixed(1) + 's'; }, (p, v) => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) c.fade_out_s = v; });
+      bindLiveRange('mc-fi', (v, el) => { el.nextElementSibling.textContent = v.toFixed(1) + 's'; }, (p, v) => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) c.fade_in_s = Math.min(v, Math.max(0, Number(c.dur || 0) / 2)); });
+      bindLiveRange('mc-fo', (v, el) => { el.nextElementSibling.textContent = v.toFixed(1) + 's'; }, (p, v) => { const c = (p[arrKey] || []).find(x => x.id === mc.id); if (c) c.fade_out_s = Math.min(v, Math.max(0, Number(c.dur || 0) / 2)); });
       document.getElementById('btn-norm-mc')?.addEventListener('click', async () => {
         try {
           const res = await fetch('/api/audio/normalize', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ src: mc.src, target_db: -20.0 }) });

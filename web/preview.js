@@ -7,12 +7,23 @@ window.PreviewEngine = (() => {
   let bgCanvas = null, bgCtx = null, bgBlurDiv = null, fxVignette = null, fxOverlay = null, cwOverlay = null, tBox = null;
   let graphicsLayer = null, lutCanvas = null, lutCtx = null, lutFallbackEl = null;
   let ckCanvas = null, ckCtx = null, revBadge = null;
-  let bgUnderVid = null, curUnderSrc = '', pendingUnderTime = null;
+  let bgUnderA = null, bgUnderB = null, underSlot = 0;
+  let curUnderSrc = ['', ''], pendingUnderTime = [null, null];
+  const underSlots = () => [bgUnderA, bgUnderB];
+  const curUnder = () => underSlots()[underSlot];
+  const standUnder = () => underSlots()[1 - underSlot];
+  const hideAllUnderlays = () => {
+    for (const u of underSlots()) {
+      if (u) { setStyle(u, 'display', 'none'); setStyle(u, 'zIndex', ''); if (!u.paused) u.pause(); }
+    }
+  };
   let activeSlot = 0; // 0 = vidA, 1 = vidB
   const MUSIC_POOL_SIZE = 4;
   const SFX_POOL_SIZE = 6;
   const IMG_EXT_RE = /\.(png|jpe?g|webp|gif|avif|svg|bmp)$/i;
-  let audioCtx = null, masterGain = null, nodes = {}, voAudio = null, curVoUrl = '';
+  let audioCtx = null, masterGain = null, nodes = {}, voAudio = null, voAudioB = null, voDecks = [], voDeckIdx = 0, curVoUrl = '', pendingVoTime = null;
+  let lastVoClipId = '', preloadedVoKey = '';
+  let prevShotKind = '', prevShotWasOverlay = false, crossfadeFromKind = '', crossfadeShotId = '', crossfadeHasStandby = false;
   let musicPool = [], sfxPool = [];
   let curVideoSrc = ['', ''], curPipActive = false;
   let pendingVidTime = [null, null], pendingPipTime = null;
@@ -62,7 +73,10 @@ window.PreviewEngine = (() => {
   // Omit proxy=1 for cutout_src so alpha channel (WebM/PNG) is preserved intact
   const cutoutUrl = src => `/api/media?${pidParam()}src=${encodeURIComponent(src)}`;
   const rawAudioUrl = src => `/api/media?${pidParam()}src=${encodeURIComponent(src)}`;
-  const voUrl = () => `/api/media?${pidParam()}kind=vo`;
+  const voUrl = () => {
+    const vTag = S.state.project?.meta?.vo_wav ? `&v=${encodeURIComponent(S.state.project.meta.vo_wav)}` : '';
+    return `/api/media?${pidParam()}kind=vo${vTag}`;
+  };
   const camUrl = () => `/api/media?${pidParam()}kind=raw_cam${useProxy ? '&proxy=1' : ''}`;
 
   // Dirty-checked inline style setter (avoids 60fps style recalc/layout thrash)
@@ -133,11 +147,33 @@ window.PreviewEngine = (() => {
     return 1 / safeFps;
   }
 
+  function voSourceTimeFor(vc, t) {
+    if (!vc) return 0;
+    const voLen = Number(S.state.project?.meta?.vo_len_s) || 0;
+    const raw = (Number(vc.in) || 0) + (t - (Number(vc.tl_start) || 0));
+    return voLen > 0 ? Math.max(0, Math.min(voLen, raw)) : Math.max(0, raw);
+  }
+
+  function canUseVoClock(t = S.state.playhead, rate = S.state.shuttleRate || 1) {
+    const voLen = Number(S.state.project?.meta?.vo_len_s) || 0;
+    const vc = S.voClipAt ? S.voClipAt(t) : null;
+    if (!vc || vc.disabled) return false;
+    const vcEnd = (Number(vc.tl_start) || 0) + (Number(vc.dur) || 0);
+    return !!(
+      voAudio && voLen > 0 && t < vcEnd - 0.08 &&
+      rate >= 0.5 && rate <= 2.0 &&
+      !voAudio.paused && !voAudio.seeking && voAudio.readyState >= 2
+    );
+  }
+
   function anchorClock(timelineT = S.state.playhead, rate = S.state.shuttleRate || 1) {
     anchorTimelineT = timelineT;
     anchorRate = rate;
     anchorPerfT = performance.now() / 1000;
-    if (audioCtx && audioCtx.state === 'running') {
+    if (canUseVoClock(timelineT, rate)) {
+      clockMode = 'vo';
+      anchorAudioT = voAudio.currentTime;
+    } else if (audioCtx && audioCtx.state === 'running') {
       clockMode = 'audio';
       anchorAudioT = audioCtx.currentTime;
     } else {
@@ -147,13 +183,27 @@ window.PreviewEngine = (() => {
   }
 
   function readMasterClock(rate = S.state.shuttleRate || 1) {
-    const useAudio = !!(audioCtx && audioCtx.state === 'running');
-    const desiredMode = useAudio ? 'audio' : 'perf';
-    // Re-anchor cleanly on clock-source transitions (e.g. async resume) or shuttle rate changes
+    const useVo = canUseVoClock(S.state.playhead, rate);
+    const useAudio = !useVo && !!(audioCtx && audioCtx.state === 'running');
+    const desiredMode = useVo ? 'vo' : (useAudio ? 'audio' : 'perf');
+    const vc = useVo && S.voClipAt ? S.voClipAt(S.state.playhead) : null;
+    // Re-anchor cleanly on clock-source transitions (e.g. VO ready, async resume) or shuttle rate changes
     if (clockMode !== desiredMode || anchorRate !== rate) {
       if (anchorRate !== rate) armSyncGuard(250);
+      if (desiredMode === 'vo' && vc) {
+        const wantSrc = voSourceTimeFor(vc, S.state.playhead);
+        if (Math.abs((voAudio.currentTime || 0) - wantSrc) > 0.25) {
+          try { voAudio.currentTime = wantSrc; } catch {}
+        }
+      }
       anchorClock(S.state.playhead, rate);
       return anchorTimelineT;
+    }
+    if (useVo && vc) {
+      // Directly lock timeline & video frames to the actual playing audio element (immune to Bluetooth A2DP latency)
+      const vcStart = Number(vc.tl_start) || 0;
+      const vcEnd = vcStart + (Number(vc.dur) || 0);
+      return Math.max(vcStart, Math.min(vcEnd, vcStart + (voAudio.currentTime - (Number(vc.in) || 0))));
     }
     if (useAudio) {
       return anchorTimelineT + (audioCtx.currentTime - anchorAudioT) * anchorRate;
@@ -184,6 +234,18 @@ window.PreviewEngine = (() => {
     return bus;
   }
 
+  function setPoolGainSmooth(v, gLin, tau = 0.010) {
+    if (!v.clipGain) return;
+    v.lastGain = gLin;
+    try {
+      if (audioCtx && audioCtx.state === 'running') {
+        v.clipGain.gain.setTargetAtTime(gLin, audioCtx.currentTime, tau);
+        return;
+      }
+    } catch {}
+    v.clipGain.gain.value = gLin;
+  }
+
   function makePoolVoice(bus) {
     const el = new Audio();
     el.crossOrigin = 'anonymous';
@@ -193,7 +255,7 @@ window.PreviewEngine = (() => {
     clipGain.gain.value = 0;
     srcNode.connect(clipGain);
     clipGain.connect(bus.low);
-    const voice = { el, srcNode, clipGain, clipId: '', srcUrl: '', pendingTime: null, lastGain: 0 };
+    const voice = { el, srcNode, clipGain, clipId: '', preClipId: '', srcUrl: '', pendingTime: null, lastGain: 0, pauseTimer: null };
     el.addEventListener('loadedmetadata', () => {
       if (voice.pendingTime !== null) {
         const pt = voice.pendingTime;
@@ -209,10 +271,11 @@ window.PreviewEngine = (() => {
 
   function pausePool(pool) {
     for (const v of pool) {
-      if (v.el && !v.el.paused) v.el.pause();
-      if (v.clipGain) {
-        v.lastGain = 0;
-        v.clipGain.gain.value = 0;
+      if (v.pauseTimer) { clearTimeout(v.pauseTimer); v.pauseTimer = null; }
+      setPoolGainSmooth(v, 0, 0.006);
+      if (v.el && !v.el.paused) {
+        const elRef = v.el;
+        v.pauseTimer = setTimeout(() => { v.pauseTimer = null; if (!S.state.playing && !elRef.paused) elRef.pause(); }, 28);
       }
     }
   }
@@ -225,8 +288,10 @@ window.PreviewEngine = (() => {
   function resetAudioPools() {
     for (const pool of [musicPool, sfxPool]) {
       for (const v of pool) {
+        if (v.pauseTimer) { clearTimeout(v.pauseTimer); v.pauseTimer = null; }
         if (v.el && !v.el.paused) v.el.pause();
         v.clipId = '';
+        v.preClipId = '';
         v.srcUrl = '';
         v.pendingTime = null;
         v.lastGain = 0;
@@ -235,22 +300,28 @@ window.PreviewEngine = (() => {
     }
   }
 
-  function syncAudioPool(pool, clips, t, forceSeek, allowDriftSeek, shuttleAbs) {
+  function syncAudioPool(pool, clips, t, forceSeek, allowDriftSeek, shuttleAbs, defaultLane = 'aud_1') {
     if (!audioCtx || !pool.length) return;
-    const active = (clips || [])
-      .filter(c => c && !c.disabled && c.src && t >= (c.tl_start || 0) && t < (c.tl_start || 0) + (c.dur || 0))
+    const mutedLanes = new Set(Array.isArray(S.state.project?.muted_lanes) ? S.state.project.muted_lanes : []);
+    const eligible = (clips || []).filter(c => c && !c.disabled && !mutedLanes.has(c.lane || defaultLane) && c.src);
+    const active = eligible
+      .filter(c => t >= (c.tl_start || 0) && t < (c.tl_start || 0) + (c.dur || 0))
       .slice(0, pool.length);
     const activeIds = new Set(active.map(c => c.id));
 
-    // Release voices whose clips are no longer active
+    // Smoothly ramp out and release voices whose clips are no longer active
     for (const v of pool) {
       if (v.clipId && !activeIds.has(v.clipId)) {
-        if (!v.el.paused) v.el.pause();
         v.clipId = '';
         v.pendingTime = null;
-        if (v.lastGain !== 0) {
-          v.lastGain = 0;
-          v.clipGain.gain.value = 0;
+        if (v.lastGain !== 0) setPoolGainSmooth(v, 0, 0.008);
+        if (!v.el.paused) {
+          if (v.pauseTimer) clearTimeout(v.pauseTimer);
+          const elRef = v.el;
+          v.pauseTimer = setTimeout(() => {
+            v.pauseTimer = null;
+            if (!v.clipId && !elRef.paused) elRef.pause();
+          }, 32);
         }
       }
     }
@@ -259,11 +330,15 @@ window.PreviewEngine = (() => {
     for (const clip of active) {
       const url = rawAudioUrl(clip.src);
       let v = pool.find(item => item.clipId === clip.id);
+      if (!v) v = pool.find(item => !item.clipId && item.preClipId === clip.id);
       if (!v) v = pool.find(item => !item.clipId && item.srcUrl === url);
       if (!v) v = pool.find(item => !item.clipId);
       if (!v) continue;
 
+      if (v.pauseTimer) { clearTimeout(v.pauseTimer); v.pauseTimer = null; }
+      const justActivated = v.clipId !== clip.id;
       v.clipId = clip.id;
+      v.preClipId = '';
       const dur = Math.max(0.05, Number(clip.dur) || 0.05);
       const localT = clamp(t - (clip.tl_start || 0), 0, dur);
       const targetTime = Math.max(0, (Number(clip.in) || 0) + localT);
@@ -273,7 +348,8 @@ window.PreviewEngine = (() => {
         v.pendingTime = targetTime;
         v.el.src = url;
       } else if (v.el.readyState >= 1) {
-        if (forceSeek || (allowDriftSeek && Math.abs((v.el.currentTime || 0) - targetTime) > 0.25)) {
+        const driftTol = justActivated ? 0.14 : 0.28;
+        if (forceSeek || (allowDriftSeek && Math.abs((v.el.currentTime || 0) - targetTime) > driftTol)) {
           try {
             const maxT = (isFinite(v.el.duration) && v.el.duration > 0) ? Math.max(0, v.el.duration - 0.02) : targetTime;
             v.el.currentTime = clamp(targetTime, 0, maxT);
@@ -285,23 +361,131 @@ window.PreviewEngine = (() => {
 
       if (Math.abs(v.el.playbackRate - rate) > 0.015) v.el.playbackRate = rate;
 
-      // Per-clip gain + smooth fade_in_s / fade_out_s envelope (0 dB neutral, clamped <= 2.0)
+      // Per-clip gain + smooth cosine fade_in_s / fade_out_s envelope (minimum 18ms anti-click edge ramp)
       let env = 1.0;
-      const fi = Math.max(0, Number(clip.fade_in_s) || 0);
-      const fo = Math.max(0, Number(clip.fade_out_s) || 0);
+      const fi = Math.max(0.018, Number(clip.fade_in_s) || 0);
+      const fo = Math.max(0.018, Number(clip.fade_out_s) || 0);
       const fCurve = clip.fade_curve || 'smooth';
       const fadeFn = S.evalFadeGain || ((u) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(u, 0, 1)));
-      if (fi > 0.01 && localT < fi) env *= fadeFn(clamp(localT / fi, 0, 1), fCurve);
-      if (fo > 0.01 && (dur - localT) < fo) env *= fadeFn(clamp((dur - localT) / fo, 0, 1), fCurve);
+      if (localT < fi) env *= fadeFn(clamp(localT / fi, 0, 1), fCurve);
+      if ((dur - localT) < fo) env *= fadeFn(clamp((dur - localT) / fo, 0, 1), fCurve);
       const gLin = (shuttleAbs > 4.0) ? 0 : Math.min(2.0, S.dbToLin(Number(clip.gain_db) || 0) * env);
       if (Math.abs(v.lastGain - gLin) > 0.002) {
-        v.lastGain = gLin;
-        v.clipGain.gain.value = gLin;
+        setPoolGainSmooth(v, gLin, 0.010);
       }
 
       if (S.state.playing && v.el.paused && shuttleAbs <= 4.0) v.el.play().catch(() => {});
-      if ((!S.state.playing || shuttleAbs > 4.0) && !v.el.paused) v.el.pause();
+      if ((!S.state.playing || shuttleAbs > 4.0) && !v.el.paused) {
+        setPoolGainSmooth(v, 0, 0.006);
+        const elRef = v.el;
+        v.pauseTimer = setTimeout(() => { v.pauseTimer = null; if ((!S.state.playing || shuttleAbs > 4.0) && !elRef.paused) elRef.pause(); }, 28);
+      }
     }
+
+    // 5-second lookahead preload for upcoming music/SFX clips so entrances never stutter!
+    if (S.state.playing && shuttleAbs <= 4.0) {
+      const upcoming = eligible
+        .filter(c => !activeIds.has(c.id) && (c.tl_start || 0) > t && (c.tl_start || 0) - t <= 5.0)
+        .sort((a, b) => (a.tl_start || 0) - (b.tl_start || 0));
+      for (const up of upcoming) {
+        if (pool.some(item => item.preClipId === up.id || item.clipId === up.id)) continue;
+        const url = rawAudioUrl(up.src);
+        let idle = pool.find(item => !item.clipId && !item.preClipId && item.srcUrl === url)
+          || pool.find(item => !item.clipId && !item.preClipId);
+        if (!idle) break;
+        idle.preClipId = up.id;
+        const inT = Math.max(0, Number(up.in) || 0);
+        if (idle.lastGain !== 0) setPoolGainSmooth(idle, 0, 0.006);
+        if (!idle.el.paused) idle.el.pause();
+        if (idle.srcUrl !== url) {
+          idle.srcUrl = url;
+          idle.pendingTime = inT;
+          idle.el.src = url;
+        } else if (idle.el.readyState >= 1 && Math.abs((idle.el.currentTime || 0) - inT) > 0.12) {
+          try { idle.el.currentTime = inT; } catch {}
+        }
+      }
+    }
+  }
+
+  function initVoDeckEl(el, deckIdx) {
+    el.crossOrigin = 'anonymous';
+    el.preload = 'auto';
+    el.addEventListener('loadedmetadata', () => {
+      if (deckIdx === voDeckIdx && (pendingVoTime !== null || S.state.playing)) {
+        const desired = S.state.playing ? S.state.playhead : pendingVoTime;
+        pendingVoTime = null;
+        if (desired !== null && Number.isFinite(desired)) {
+          const vc = S.voClipAt ? S.voClipAt(desired) : null;
+          if (vc && !vc.disabled) {
+            try {
+              const maxT = (isFinite(el.duration) && el.duration > 0) ? Math.max(0, el.duration - 0.02) : desired;
+              el.currentTime = clamp(voSourceTimeFor(vc, desired), 0, maxT);
+            } catch {}
+          }
+        }
+      }
+      const vcNow = S.voClipAt ? S.voClipAt(S.state.playhead) : null;
+      if (deckIdx === voDeckIdx && S.state.playing && !activeInsert && vcNow && !vcNow.disabled && el.paused) {
+        el.play().catch(() => {});
+      }
+    });
+    return el;
+  }
+
+  function ensureVoElement() {
+    const targetVo = voUrl();
+    if (!targetVo || !S.state.project?.meta?.vo_len_s) return null;
+    if (!voAudio) {
+      curVoUrl = targetVo;
+      voAudio = initVoDeckEl(new Audio(curVoUrl), 0);
+      voAudioB = initVoDeckEl(new Audio(curVoUrl), 1);
+      voDeckIdx = 0;
+    } else if (curVoUrl !== targetVo) {
+      curVoUrl = targetVo;
+      pendingVoTime = S.state.playhead || 0;
+      preloadedVoKey = '';
+      lastVoClipId = '';
+      if (voDecks.length === 2) {
+        voDecks.forEach(d => { if (!d.el.paused) d.el.pause(); d.el.src = targetVo; });
+      } else {
+        voAudio.src = targetVo;
+        if (voAudioB) voAudioB.src = targetVo;
+      }
+    }
+    return voAudio;
+  }
+
+  function preloadNextVoClip(curVc) {
+    if (!curVc || voDecks.length < 2) return;
+    const all = (S.state.project?.vo_clips || []).filter(c => c && !c.disabled).sort((a, b) => (a.tl_start || 0) - (b.tl_start || 0));
+    const curEnd = (Number(curVc.tl_start) || 0) + (Number(curVc.dur) || 0);
+    const nxt = all.find(c => c.id !== curVc.id && (Number(c.tl_start) || 0) >= curEnd - 0.05);
+    if (!nxt) return;
+    const targetIn = Math.max(0, Number(nxt.in) || 0);
+    const key = `${nxt.id}|${targetIn.toFixed(3)}`;
+    if (preloadedVoKey === key) return;
+    const sb = voDecks[1 - voDeckIdx];
+    if (!sb || sb.el.readyState < 1) return;
+    preloadedVoKey = key;
+    if (!sb.el.paused) sb.el.pause();
+    if (Math.abs((sb.el.currentTime || 0) - targetIn) > 0.06) {
+      try {
+        const maxT = (isFinite(sb.el.duration) && sb.el.duration > 0) ? Math.max(0, sb.el.duration - 0.02) : targetIn;
+        sb.el.currentTime = clamp(targetIn, 0, maxT);
+      } catch {}
+    }
+  }
+
+  function setVoDeckGain(deck, val, tau = 0.007) {
+    if (!deck?.gain) return;
+    try {
+      if (audioCtx && audioCtx.state === 'running') {
+        deck.gain.gain.setTargetAtTime(val, audioCtx.currentTime, tau);
+        return;
+      }
+    } catch {}
+    deck.gain.gain.value = val;
   }
 
   function ensureAudioGraph() {
@@ -317,20 +501,36 @@ window.PreviewEngine = (() => {
     masterGain = audioCtx.createGain();
     masterGain.connect(audioCtx.destination);
     window.ProUI?.attachAudioContext?.(audioCtx, masterGain);
-    curVoUrl = voUrl();
-    voAudio = new Audio(curVoUrl); voAudio.crossOrigin = 'anonymous'; voAudio.preload = 'auto';
-    nodes.vo = makeChannel(voAudio);
+    ensureVoElement();
+    if (!voAudio) {
+      curVoUrl = voUrl();
+      voAudio = initVoDeckEl(new Audio(curVoUrl), 0);
+      voAudioB = initVoDeckEl(new Audio(curVoUrl), 1);
+      voDeckIdx = 0;
+    }
+    // Dual-deck VO bus: both decks route through individual anti-click crossfade gains into nodes.vo
+    nodes.vo = makeBus();
+    voDecks = [voAudio, voAudioB].map((el, idx) => {
+      const src = audioCtx.createMediaElementSource(el);
+      const gain = audioCtx.createGain();
+      gain.gain.value = idx === voDeckIdx ? 1 : 0;
+      src.connect(gain);
+      gain.connect(nodes.vo.low);
+      return { el, src, gain, pauseTimer: null };
+    });
+    nodes.vo.el = voAudio;
     nodes.game_bed = makeChannel(vidA);
     nodes.music = makeBus();
     nodes.sfx = makeBus();
-    // Keep standby vidB and underlay bgUnderVid routed into game_bed bus cleanly
+    // Keep standby vidB and double-buffered underlays bgUnderA/bgUnderB routed into game_bed bus cleanly
     try {
       const srcB = audioCtx.createMediaElementSource(vidB);
       srcB.connect(nodes.game_bed.low);
     } catch {}
-    if (bgUnderVid) {
+    for (const uEl of underSlots()) {
+      if (!uEl) continue;
       try {
-        const srcU = audioCtx.createMediaElementSource(bgUnderVid);
+        const srcU = audioCtx.createMediaElementSource(uEl);
         srcU.connect(nodes.game_bed.low);
       } catch {}
     }
@@ -345,11 +545,16 @@ window.PreviewEngine = (() => {
     }
   }
 
-  function setSmoothParam(key, param, val) {
+  function setSmoothParam(key, param, val, tau = 0.014) {
     if (lastMixerCache[key] !== val) {
       lastMixerCache[key] = val;
-      try { param.setTargetAtTime(val, audioCtx.currentTime, 0.02); }
-      catch { param.value = val; }
+      try {
+        if (audioCtx && audioCtx.state === 'running') {
+          param.setTargetAtTime(val, audioCtx.currentTime, tau);
+          return;
+        }
+      } catch {}
+      param.value = val;
     }
   }
 
@@ -407,9 +612,23 @@ window.PreviewEngine = (() => {
       }
       const enabled = anySolo ? !!cfg.solo : !cfg.mute;
       let gDb = (cfg.gain_db || 0) + S.evalTrackEnvDb(tid, t);
-      if (tid === 'vo' && (voCut || activeInsert)) gDb = -120;
-      if (tid !== 'vo' && cfg.duck?.enabled && voActive) gDb += (cfg.duck.amount_db || -12);
       let shotFade = 1.0;
+      if (tid === 'vo') {
+        const vc = S.voClipAt ? S.voClipAt(t) : null;
+        if (voCut || activeInsert || !vc || vc.disabled) {
+          gDb = -120;
+        } else {
+          gDb += Number(vc.gain_db || 0);
+          const vDur = Math.max(0.05, Number(vc.dur || 0));
+          const vLoc = clamp(t - (Number(vc.tl_start) || 0), 0, vDur);
+          const fi = Math.max(0.015, Number(vc.fade_in_s || 0));
+          const fo = Math.max(0.015, Number(vc.fade_out_s || 0));
+          const fadeFn = S.evalFadeGain || ((u) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(u, 0, 1)));
+          if (vLoc < fi) shotFade *= fadeFn(clamp(vLoc / fi, 0, 1), 'smooth');
+          if (vLoc > vDur - fo) shotFade *= fadeFn(clamp((vDur - vLoc) / fo, 0, 1), 'smooth');
+        }
+      }
+      if (tid !== 'vo' && cfg.duck?.enabled && voActive) gDb += (cfg.duck.amount_db || -12);
       if (tid === 'game_bed') {
         if (!bedInfo || activeInsert || highSpeed) {
           gDb = -120;
@@ -417,18 +636,18 @@ window.PreviewEngine = (() => {
           const bs = bedInfo.shot;
           const bDur = Math.max(0.05, bedInfo.end - bedInfo.start);
           const bLoc = clamp(t - bedInfo.start, 0, bDur);
-          const bFi = Math.max(0, Number(bs.fade_in_s) || 0);
-          const bFo = Math.max(0, Number(bs.fade_out_s) || 0);
+          const bFi = Math.max(0.015, Number(bs.fade_in_s) || 0);
+          const bFo = Math.max(0.015, Number(bs.fade_out_s) || 0);
           const bCurve = bs.fade_curve || 'smooth';
           const fadeFn = S.evalFadeGain || ((u) => 0.5 - 0.5 * Math.cos(Math.PI * clamp(u, 0, 1)));
-          if (bFi > 0.01 && bLoc < bFi) shotFade *= fadeFn(clamp(bLoc / bFi, 0, 1), bCurve);
-          if (bFo > 0.01 && (bDur - bLoc) < bFo) shotFade *= fadeFn(clamp((bDur - bLoc) / bFo, 0, 1), bCurve);
+          if (bLoc < bFi) shotFade *= fadeFn(clamp(bLoc / bFi, 0, 1), bCurve);
+          if ((bDur - bLoc) < bFo) shotFade *= fadeFn(clamp((bDur - bLoc) / bFo, 0, 1), bCurve);
         }
       }
       if (tid === 'music' && activeInsert) gDb = -120;
       if (tid === 'sfx' && activeInsert) gDb = -120;
       const lin = (!enabled || gDb <= -110) ? 0 : Math.min(2.0, S.dbToLin(gDb) * shotFade);
-      setParam(tid + '_g', ch.gain.gain, lin);
+      setSmoothParam(tid + '_g', ch.gain.gain, lin, 0.008);
     }
   }
 
@@ -447,21 +666,26 @@ window.PreviewEngine = (() => {
       bgBlurDiv.appendChild(bgCanvas);
       stageEl.insertBefore(bgBlurDiv, stageEl.firstChild);
     }
-    if (!bgUnderVid) {
-      bgUnderVid = document.createElement('video');
-      bgUnderVid.id = 'bg-under-vid';
-      bgUnderVid.className = 'layer';
-      bgUnderVid.muted = true;
-      bgUnderVid.playsInline = true;
-      bgUnderVid.preload = 'auto';
-      bgUnderVid.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000;z-index:1;display:none;pointer-events:none;';
-      bgUnderVid.addEventListener('loadedmetadata', () => {
-        if (pendingUnderTime !== null) {
-          const t = pendingUnderTime; pendingUnderTime = null;
-          try { bgUnderVid.currentTime = t; } catch {}
-        }
-      });
-      stageEl.insertBefore(bgUnderVid, imgStage || fadeCurtain || null);
+    if (!bgUnderA) {
+      const makeUnderEl = (id, idx) => {
+        const el = document.createElement('video');
+        el.id = id;
+        el.className = 'layer';
+        el.muted = true;
+        el.playsInline = true;
+        el.preload = 'auto';
+        el.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:transparent;z-index:1;display:none;pointer-events:none;transform-origin:center center;';
+        el.addEventListener('loadedmetadata', () => {
+          if (pendingUnderTime[idx] !== null) {
+            const pt = pendingUnderTime[idx]; pendingUnderTime[idx] = null;
+            try { el.currentTime = pt; } catch {}
+          }
+        });
+        stageEl.insertBefore(el, imgStage || fadeCurtain || null);
+        return el;
+      };
+      bgUnderA = makeUnderEl('bg-under-a', 0);
+      bgUnderB = makeUnderEl('bg-under-b', 1);
     }
     if (!fxVignette) {
       fxVignette = document.createElement('div');
@@ -738,6 +962,7 @@ window.PreviewEngine = (() => {
       case 'flash_white':
         return { clipPath: null, txPct: 0, scale: 1, opacity: 1, curtainDark: 0, flashWhite: 1 - e };
       case 'crossfade':
+      case 'dissolve':
         return { clipPath: null, txPct: 0, scale: 1, opacity: e, curtainDark: 0, flashWhite: 0 };
       case 'dip_black':
         return { clipPath: null, txPct: 0, scale: 1, opacity: 1, curtainDark: 1 - e, flashWhite: 0 };
@@ -1517,8 +1742,8 @@ window.PreviewEngine = (() => {
       Math.abs(finalRot) < 0.05 &&
       Math.abs(finalSx - 1) < 0.002 && Math.abs(finalSy - 1) < 0.002;
     const tf = isIdentity
-      ? 'none'
-      : `translate(${finalTx.toFixed(2)}%, ${finalTy.toFixed(2)}%) rotate(${finalRot.toFixed(2)}deg) scale(${finalSx.toFixed(4)}, ${finalSy.toFixed(4)})`;
+      ? 'translateZ(0)'
+      : `translate3d(${finalTx.toFixed(2)}%, ${finalTy.toFixed(2)}%, 0) rotate(${finalRot.toFixed(2)}deg) scale(${finalSx.toFixed(4)}, ${finalSy.toFixed(4)})`;
 
     setStyle(el, 'transform', tf);
     setStyle(el, 'opacity', finalOpacity.toFixed(3));
@@ -1553,8 +1778,39 @@ window.PreviewEngine = (() => {
     if (!tBox) return;
     if (isDraggingTBox) return;
     const sel = S.state.selected;
+    if (S.state.playing || activeInsert || !sel) {
+      setStyle(tBox, 'display', 'none');
+      return;
+    }
+
+    // Text overlay transform box (4 corner resize handles + top rotate handle + move)
+    if (sel.type === 'text') {
+      const tx = (S.state.project?.texts || []).find(k => k.id === sel.id);
+      const tEl = tx ? textNodeMap.get(tx.id) : null;
+      if (!tx || !tEl || !tEl.isConnected || tEl.style.display === 'none') {
+        setStyle(tBox, 'display', 'none');
+        return;
+      }
+      const sw = stageEl.clientWidth || 1;
+      const sh = stageEl.clientHeight || 1;
+      const sc = clamp(Number(tx.scale ?? 1), 0.1, 4.0);
+      const bw = Math.max(28, (tEl.offsetWidth || 60) * sc);
+      const bh = Math.max(20, (tEl.offsetHeight || 28) * sc);
+      const cx = sw * (tx.x_pct ?? 0.5);
+      const cy = sh * (tx.y_pct ?? 0.85);
+      const rot = Number(tx.rotate_deg ?? tx.rotate ?? 0);
+      setStyle(tBox, 'display', 'block');
+      setStyle(tBox, 'zIndex', '8');
+      setStyle(tBox, 'left', (cx - bw * 0.5).toFixed(1) + 'px');
+      setStyle(tBox, 'top', (cy - bh * 0.5).toFixed(1) + 'px');
+      setStyle(tBox, 'width', bw.toFixed(1) + 'px');
+      setStyle(tBox, 'height', bh.toFixed(1) + 'px');
+      setStyle(tBox, 'transform', Math.abs(rot) > 0.05 ? `rotate(${rot.toFixed(2)}deg)` : 'none');
+      return;
+    }
+
     const info = currentShotInfo;
-    const show = !S.state.playing && !activeInsert && !!info && !!sel && sel.type === 'shot' && sel.id === info.shot.id;
+    const show = !!info && sel.type === 'shot' && sel.id === info.shot.id;
     if (!show) {
       setStyle(tBox, 'display', 'none');
       return;
@@ -1572,6 +1828,7 @@ window.PreviewEngine = (() => {
     const cy = sh * 0.5 + ev.py * 0.5 * sh;
 
     setStyle(tBox, 'display', 'block');
+    setStyle(tBox, 'zIndex', '6');
     setStyle(tBox, 'left', (cx - bw * 0.5).toFixed(1) + 'px');
     setStyle(tBox, 'top', (cy - bh * 0.5).toFixed(1) + 'px');
     setStyle(tBox, 'width', bw.toFixed(1) + 'px');
@@ -1581,8 +1838,118 @@ window.PreviewEngine = (() => {
 
   function wireTransformBoxDrag() {
     tBox.addEventListener('mousedown', e => {
+      if (S.state.playing) return;
+      const sel = S.state.selected;
+
+      // Handle on-canvas drag / corner resize / rotate for selected TEXT overlays
+      if (sel && sel.type === 'text') {
+        const tx = (S.state.project?.texts || []).find(k => k.id === sel.id);
+        const tEl = tx ? textNodeMap.get(tx.id) : null;
+        if (!tx || !tEl) return;
+        if (S.state.lockedLanes.has(tx.lane || 'ov_text')) {
+          S.showToast?.('Text lane is locked');
+          return;
+        }
+        e.stopPropagation();
+        e.preventDefault();
+        const role = e.target.dataset?.role || '';
+        const corner = e.target.dataset?.corner || '';
+        const mode = role === 'rotate' ? 'rotate' : (corner ? 'scale' : 'move');
+        const rect = stageEl.getBoundingClientRect();
+        const sw = Math.max(1, rect.width), sh = Math.max(1, rect.height);
+        const sx0 = e.clientX, sy0 = e.clientY;
+        const startX = tx.x_pct ?? 0.5, startY = tx.y_pct ?? 0.85;
+        const startSize = Number(tx.size) || 46;
+        const startScale = Number(tx.scale ?? 1);
+        const startRot = Number(tx.rotate_deg ?? tx.rotate ?? 0);
+        const cxClient = rect.left + sw * startX;
+        const cyClient = rect.top + sh * startY;
+        const startDist = Math.max(12, Math.hypot(sx0 - cxClient, sy0 - cyClient));
+        const startAngle = Math.atan2(sy0 - cyClient, sx0 - cxClient) * (180 / Math.PI);
+        const guideX = document.getElementById('tbox-guide-x');
+        const guideY = document.getElementById('tbox-guide-y');
+        const setGuide = (el, pct) => {
+          if (!el) return;
+          if (pct === null) { el.style.display = 'none'; return; }
+          el.style.display = 'block';
+          if (el.classList.contains('v')) el.style.left = `${(pct * 100).toFixed(2)}%`;
+          else el.style.top = `${(pct * 100).toFixed(2)}%`;
+        };
+        let nextX = startX, nextY = startY, nextSize = startSize, nextRot = startRot, moved = false;
+        isDraggingTBox = true;
+        S.acquireDragLease?.();
+
+        const onMove = ev => {
+          moved = true;
+          if (mode === 'move') {
+            let rx = clamp(startX + (ev.clientX - sx0) / sw, 0.04, 0.96);
+            let ry = clamp(startY + (ev.clientY - sy0) / sh, 0.04, 0.96);
+            let gX = null, gY = null;
+            if (!ev.altKey) {
+              if (Math.abs(rx - 0.5) <= 0.018) { rx = 0.5; gX = 0.5; }
+              if (Math.abs(ry - 0.5) <= 0.018) { ry = 0.5; gY = 0.5; }
+            }
+            nextX = +rx.toFixed(3); nextY = +ry.toFixed(3);
+            tx.x_pct = nextX; tx.y_pct = nextY;
+            tEl.style.left = (nextX * 100) + '%';
+            tEl.style.top = (nextY * 100) + '%';
+            setGuide(guideX, gX); setGuide(guideY, gY);
+          } else if (mode === 'rotate') {
+            const ang = Math.atan2(ev.clientY - cyClient, ev.clientX - cxClient) * (180 / Math.PI);
+            let r = startRot + (ang - startAngle);
+            while (r > 180) r -= 360;
+            while (r < -180) r += 360;
+            if (ev.shiftKey) r = Math.round(r / 15) * 15;
+            else if (!ev.altKey) {
+              for (const snap of [-180, -90, 0, 90, 180]) {
+                if (Math.abs(r - snap) <= 3.5) { r = snap; break; }
+              }
+            }
+            nextRot = +r.toFixed(1);
+            tx.rotate_deg = nextRot;
+            setGuide(guideX, Math.abs(nextRot) < 0.1 ? 0.5 : null);
+            setGuide(guideY, Math.abs(nextRot) < 0.1 ? 0.5 : null);
+          } else {
+            // Corner drag resizes crisp font size directly!
+            const curDist = Math.hypot(ev.clientX - cxClient, ev.clientY - cyClient);
+            const ratio = curDist / startDist;
+            nextSize = Math.round(clamp(startSize * ratio, 14, 220));
+            tx.size = nextSize;
+            tEl.style.fontSize = Math.max(12, Math.round(nextSize * 0.42)) + 'px';
+            setGuide(guideX, null); setGuide(guideY, null);
+          }
+          updateTextAnimations(S.state.playhead, [tx]);
+          isDraggingTBox = false;
+          updateTransformBox();
+          isDraggingTBox = true;
+        };
+        const onUp = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          setGuide(guideX, null); setGuide(guideY, null);
+          isDraggingTBox = false;
+          S.releaseDragLease?.();
+          if (!moved) return;
+          // Restore prior values briefly so S.mutate records a clean undo snapshot
+          tx.x_pct = startX; tx.y_pct = startY; tx.size = startSize; tx.rotate_deg = startRot;
+          S.mutate(p => {
+            const target = (p.texts || []).find(k => k.id === tx.id);
+            if (!target) return;
+            target.x_pct = nextX;
+            target.y_pct = nextY;
+            target.size = nextSize;
+            target.rotate_deg = nextRot;
+            delete target.rotate;
+          }, 'edit');
+          updateTransformBox();
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+        return;
+      }
+
       const info = currentShotInfo;
-      if (!info || S.state.playing) return;
+      if (!info) return;
       const s = info.shot;
       if (S.state.lockedLanes.has(s.lane || 'main')) {
         S.showToast?.('Track is locked');
@@ -1723,7 +2090,7 @@ window.PreviewEngine = (() => {
         const dur = Math.max(0.1, info.end - info.start);
         const localT = S.state.playhead - info.start;
         const ckVisible = isChromaEnabled(s) && ckCanvas && ckCanvas.style.display !== 'none';
-        const underVisible = !!(bgUnderVid && bgUnderVid.style.display !== 'none');
+        const underVisible = !!(curUnder() && curUnder().style.display !== 'none');
         const visualTarget = ckVisible ? ckCanvas : mediaEl;
         const trState = evalTransition(s, localT, dur);
         currentEvalProps = applyClipVisuals(visualTarget, s, localT, dur, {
@@ -1787,10 +2154,30 @@ window.PreviewEngine = (() => {
   }
 
   // --- PiP (with per-clip overrides falling back to global project.pip_style) ---
+  function resolvePipGeom(pipClip) {
+    const ps = S.state.project?.pip_style || { x_pct: 0.749, y_pct: 0.031, w_pct: 0.233, h_pct: 0.233, border_px: 0, border_color: '#f6f4ee', radius: 0 };
+    const pickNum = (v, fb) => (v !== undefined && v !== null && Number.isFinite(Number(v))) ? Number(v) : Number(fb);
+    return {
+      x_pct: pickNum(pipClip?.x_pct, ps.x_pct ?? 0.749),
+      y_pct: pickNum(pipClip?.y_pct, ps.y_pct ?? 0.031),
+      w_pct: pickNum(pipClip?.w_pct, ps.w_pct ?? 0.233),
+      h_pct: pickNum(pipClip?.h_pct, ps.h_pct ?? 0.233),
+      border_px: pickNum(pipClip?.border_px, ps.border_px ?? 0),
+      border_color: (pipClip && pipClip.border_color) || ps.border_color || '#f6f4ee',
+      radius: pickNum(pipClip?.radius, ps.radius ?? 0),
+      opacity: pickNum(pipClip?.opacity, ps.opacity ?? 1),
+      flip_h: !!(pipClip?.flip_h ?? ps.flip_h),
+    };
+  }
+
   function normalizePipVisualClip(pipClip) {
     if (!pipClip) return null;
+    const ps = S.state.project?.pip_style || {};
     const out = { ...pipClip };
-    if (pipClip.scale !== undefined && pipClip.scale !== null) {
+    if (out.opacity === undefined && ps.opacity !== undefined) out.opacity = Number(ps.opacity);
+    if (out.flip_h === undefined && ps.flip_h !== undefined) out.flip_h = !!ps.flip_h;
+    // Avoid double-scaling when per-clip w_pct/h_pct already encodes size
+    if (pipClip.scale !== undefined && pipClip.scale !== null && pipClip.w_pct === undefined) {
       if (out.scale_x === undefined) out.scale_x = Number(pipClip.scale);
       if (out.scale_y === undefined) out.scale_y = Number(pipClip.scale);
     }
@@ -1798,15 +2185,12 @@ window.PreviewEngine = (() => {
   }
 
   function applyPipStyle(pipClip) {
-    const ps = S.state.project?.pip_style || { x_pct: 0.749, y_pct: 0.031, w_pct: 0.233, h_pct: 0.233, border_px: 0, border_color: '#f6f4ee', radius: 0 };
-    const borderPx = (pipClip && pipClip.border_px !== undefined && pipClip.border_px !== null) ? Number(pipClip.border_px) : Number(ps.border_px || 0);
-    const borderCol = (pipClip && pipClip.border_color) || ps.border_color || '#f6f4ee';
-    const radius = (pipClip && pipClip.radius !== undefined && pipClip.radius !== null) ? Number(pipClip.radius) : Number(ps.radius || 0);
-    const radCss = radius > 0 ? `border-radius:${radius}${radius <= 50 ? 'px' : '%'};` : '';
-    vidPip.style.cssText = `position:absolute;object-fit:cover;object-position:center 22%;z-index:6;pointer-events:none;left:${ps.x_pct*100}%;top:${ps.y_pct*100}%;width:${ps.w_pct*100}%;height:${ps.h_pct*100}%;display:${curPipActive && !activeInsert ? 'block' : 'none'};${radCss}` + (borderPx > 0 ? `border:${borderPx}px solid ${borderCol};` : 'border:none;');
+    const g = resolvePipGeom(pipClip);
+    const radCss = g.radius > 0 ? `border-radius:${g.radius}px;` : '';
+    vidPip.style.cssText = `position:absolute;object-fit:cover;object-position:center 22%;z-index:6;pointer-events:none;left:${g.x_pct*100}%;top:${g.y_pct*100}%;width:${g.w_pct*100}%;height:${g.h_pct*100}%;display:${curPipActive && !activeInsert ? 'block' : 'none'};${radCss}` + (g.border_px > 0 ? `border:${g.border_px}px solid ${g.border_color};` : 'border:none;');
     styleCache.delete(vidPip); // cssText reset invalidates cached inline styles
-    pipHandle.style.left = (ps.x_pct*100)+'%'; pipHandle.style.top = (ps.y_pct*100)+'%';
-    pipHandle.style.width = (ps.w_pct*100)+'%'; pipHandle.style.height = (ps.h_pct*100)+'%';
+    pipHandle.style.left = (g.x_pct*100)+'%'; pipHandle.style.top = (g.y_pct*100)+'%';
+    pipHandle.style.width = (g.w_pct*100)+'%'; pipHandle.style.height = (g.h_pct*100)+'%';
     if (pipClip) {
       const dur = Math.max(0.1, (pipClip.vo_e || 0) - (pipClip.vo_s || 0));
       const localT = Math.max(0, S.state.playhead - (pipClip.vo_s || 0));
@@ -1866,7 +2250,9 @@ window.PreviewEngine = (() => {
   }
 
   function preloadUnderlayForShot(tProbe, topShot, topEff) {
-    if (!bgUnderVid || !S.shotUnderAt || bgUnderVid.style.display === 'block') return;
+    const sbIdx = 1 - underSlot;
+    const sbU = underSlots()[sbIdx];
+    if (!sbU || !S.shotUnderAt) return;
     const bgModeReq = String(topShot.bg_mode || S.state.project?.bg_mode || 'black').toLowerCase();
     if (bgModeReq === 'color' || bgModeReq === 'blur') return;
     const uInfo = S.shotUnderAt(tProbe, topShot);
@@ -1877,24 +2263,27 @@ window.PreviewEngine = (() => {
     const uSpeed = us.kind === 'cam' ? 1.0 : clamp(Number(us.speed ?? 1), 0.25, 4.0);
     const uBase = us.kind === 'cam' ? S.voToRaw(tProbe) : Math.max(0, (us.in || 0) + Math.max(0, tProbe - uInfo.start) * uSpeed);
     const uLoop = us.kind !== 'cam' && !!us.loop;
-    const uDur = (curUnderSrc === uEff.url && isFinite(bgUnderVid.duration) && bgUnderVid.duration > 0) ? bgUnderVid.duration : 0;
+    const uDur = (curUnderSrc[sbIdx] === uEff.url && isFinite(sbU.duration) && sbU.duration > 0) ? sbU.duration : 0;
     const uTarget = (uLoop && uDur > 0.1) ? (uBase % uDur) : uBase;
     const uKey = `${uEff.url}|${uTarget.toFixed(1)}`;
-    if (preloadedUnderKey === uKey && curUnderSrc === uEff.url) return;
+    // Already loaded in active underlay at close timestamp? No need to reload standby.
+    const actU = curUnder();
+    if (curUnderSrc[underSlot] === uEff.url && actU && actU.readyState >= 2 && Math.abs((actU.currentTime || 0) - uTarget) < 1.2) return;
+    if (preloadedUnderKey === uKey && curUnderSrc[sbIdx] === uEff.url) return;
     preloadedUnderKey = uKey;
-    bgUnderVid.muted = true;
-    bgUnderVid.loop = uLoop;
-    if (!bgUnderVid.paused) bgUnderVid.pause();
-    if (curUnderSrc !== uEff.url) {
-      curUnderSrc = uEff.url;
-      pendingUnderTime = uTarget;
-      bgUnderVid.src = uEff.url;
-    } else if (bgUnderVid.readyState >= 1) {
-      if (Math.abs((bgUnderVid.currentTime || 0) - uTarget) > 0.15) {
-        try { bgUnderVid.currentTime = uTarget; } catch {}
+    sbU.muted = true;
+    sbU.loop = uLoop;
+    if (!sbU.paused) sbU.pause();
+    if (curUnderSrc[sbIdx] !== uEff.url) {
+      curUnderSrc[sbIdx] = uEff.url;
+      pendingUnderTime[sbIdx] = uTarget;
+      sbU.src = uEff.url;
+    } else if (sbU.readyState >= 1) {
+      if (Math.abs((sbU.currentTime || 0) - uTarget) > 0.15) {
+        try { sbU.currentTime = uTarget; } catch {}
       }
     } else {
-      pendingUnderTime = uTarget;
+      pendingUnderTime[sbIdx] = uTarget;
     }
   }
 
@@ -1951,6 +2340,7 @@ window.PreviewEngine = (() => {
         w: String(it.w ?? it.word ?? it.text ?? ''),
         s: Number(it.s ?? it.start ?? start),
         e: Number(it.e ?? it.end ?? end),
+        br: !!it.br,
       }));
     }
     const raw = String(tx.text || '').trim().split(/\s+/).filter(Boolean);
@@ -1971,6 +2361,29 @@ window.PreviewEngine = (() => {
     const meta = karaokeMetaMap.get(tx.id);
     if (!meta || !meta.words.length) return;
     const words = meta.words;
+    const kStyle = String(tx.karaoke_style || 'highlight').toLowerCase();
+    if (kStyle === 'reveal') {
+      // Word-by-word cumulative reveal: each word pops in right as spoken and stays in one unified block
+      let shownCount = 0;
+      for (let i = 0; i < words.length; i++) {
+        if (t >= words[i].s) shownCount = i + 1;
+      }
+      if (meta.activeIdx === shownCount) return;
+      for (let i = 0; i < meta.spans.length; i++) {
+        const sp = meta.spans[i];
+        if (!sp) continue;
+        if (i < shownCount) {
+          sp.style.opacity = '1';
+          sp.style.transform = 'scale(1)';
+        } else {
+          sp.style.opacity = '0';
+          sp.style.transform = 'scale(0.84)';
+        }
+      }
+      meta.activeIdx = shownCount;
+      return;
+    }
+
     let idx = -1;
     for (let i = 0; i < words.length; i++) {
       if (t >= words[i].s && t < words[i].e) { idx = i; break; }
@@ -1990,7 +2403,6 @@ window.PreviewEngine = (() => {
     if (idx >= 0 && meta.spans[idx]) {
       const aSpan = meta.spans[idx];
       const kColor = tx.karaoke_color || '#2fb3b3';
-      const kStyle = String(tx.karaoke_style || 'highlight').toLowerCase();
       aSpan.classList.add('active', 'is-active');
       if (kStyle === 'pop') {
         aSpan.style.color = kColor;
@@ -2051,7 +2463,7 @@ window.PreviewEngine = (() => {
     const active = (S.state.project?.texts || []).filter(tx => !tx.disabled && !S.state.hiddenLanes.has(tx.lane || 'ov_text') && t >= tx.start && t <= tx.end);
     const sig = active.map(tx => [
       tx.id, tx.text, tx.start, tx.end, tx.x_pct, tx.y_pct, tx.scale, tx.rotate_deg, tx.size, tx.color,
-      tx.font_family, tx.bold, tx.italic, tx.uppercase,
+      tx.font_family, tx.font_weight, tx.bold, tx.italic, tx.uppercase,
       tx.bg_color, tx.bg_opacity, tx.stroke_color, tx.stroke_width,
       tx.shadow, tx.letter_spacing, tx.text_align, tx.opacity,
       tx.anim_in, tx.anim_out, tx.anim_in_dur, tx.anim_out_dur,
@@ -2072,7 +2484,8 @@ window.PreviewEngine = (() => {
         el.style.fontSize = Math.max(12, Math.round((tx.size || 46) * 0.42)) + 'px';
         el.style.color = tx.color || '#f6f4ee';
         if (tx.font_family) el.style.fontFamily = tx.font_family;
-        if (tx.bold !== undefined) el.style.fontWeight = tx.bold ? '700' : '400';
+        if (tx.font_weight) el.style.fontWeight = String(tx.font_weight);
+        else if (tx.bold !== undefined) el.style.fontWeight = tx.bold ? '700' : '400';
         if (tx.italic !== undefined) el.style.fontStyle = tx.italic ? 'italic' : 'normal';
         if (tx.uppercase !== undefined) el.style.textTransform = tx.uppercase ? 'uppercase' : 'none';
         if (tx.bg_color !== undefined || tx.bg_opacity !== undefined) {
@@ -2095,21 +2508,33 @@ window.PreviewEngine = (() => {
 
         if (tx.karaoke) {
           const kWords = getKaraokeWords(tx);
+          const isReveal = String(tx.karaoke_style || '').toLowerCase() === 'reveal';
           const spans = [];
           for (let i = 0; i < kWords.length; i++) {
-            if (i > 0) el.appendChild(document.createTextNode(' '));
+            if (i > 0 && !kWords[i - 1].br) el.appendChild(document.createTextNode(' '));
             const sp = document.createElement('span');
             sp.className = 'k-word';
-            sp.style.cssText = 'display:inline-block;padding:0 2px;border-radius:3px;transform-origin:center bottom;transition:color 60ms linear,background-color 60ms linear,transform 80ms ease-out;';
+            sp.style.cssText = isReveal
+              ? 'display:inline-block;padding:0 3px;opacity:0;transform:scale(0.84);transform-origin:center center;transition:opacity 75ms ease-out,transform 110ms cubic-bezier(0.22,1,0.36,1);'
+              : 'display:inline-block;padding:0 2px;border-radius:3px;transform-origin:center bottom;transition:color 60ms linear,background-color 60ms linear,transform 80ms ease-out;';
             sp.textContent = kWords[i].w;
             el.appendChild(sp);
             spans.push(sp);
+            if (kWords[i].br) el.appendChild(document.createElement('br'));
           }
           karaokeMetaMap.set(tx.id, { words: kWords, spans, activeIdx: -2 });
         } else {
           el.textContent = tx.text || 'Text';
         }
 
+        el.addEventListener('dblclick', e => {
+          e.stopPropagation();
+          S.selectSingle('text', tx.id);
+          setTimeout(() => {
+            const box = document.getElementById('tx-txt');
+            if (box) { box.focus(); box.select(); }
+          }, 20);
+        });
         el.addEventListener('mousedown', e => {
           e.stopPropagation();
           S.selectSingle('text', tx.id);
@@ -2154,8 +2579,9 @@ window.PreviewEngine = (() => {
     const tok = ++previewReqToken;
     vidIns.dataset.reqToken = String(tok);
     vidA.pause(); vidB.pause(); vidPip.pause();
-    if (bgUnderVid && !bgUnderVid.paused) bgUnderVid.pause();
+    hideAllUnderlays();
     if (voAudio) voAudio.pause();
+    if (voAudioB) voAudioB.pause();
     pauseAllAudioPools();
     hideChromaCanvas();
     hideLutCanvas();
@@ -2164,10 +2590,14 @@ window.PreviewEngine = (() => {
     if (fxVignette) setStyle(fxVignette, 'display', 'none');
     if (fxOverlay) setStyle(fxOverlay, 'display', 'none');
     if (bgBlurDiv) setStyle(bgBlurDiv, 'display', 'none');
-    if (bgUnderVid) setStyle(bgUnderVid, 'display', 'none');
+    hideAllUnderlays();
     if (revBadge) setStyle(revBadge, 'display', 'none');
     vidIns.style.display = 'block';
     vidIns.muted = S.state.masterMuted;
+    vidIns.onplaying = () => {
+      if (tok !== previewReqToken || !activeInsert) return;
+      insStartedAt = performance.now();
+    };
     vidIns.onloadedmetadata = () => {
       if (tok !== previewReqToken || !activeInsert) return;
       try { vidIns.currentTime = ins.in || 0; } catch {}
@@ -2182,7 +2612,8 @@ window.PreviewEngine = (() => {
       anchorClock(jumpTo, S.state.shuttleRate || 1);
       syncFrame(true, false);
     };
-    vidIns.src = mediaUrl(ins.src);
+    // Proxies are video-only (-an); always use rawAudioUrl so insert dialogue audio actually plays!
+    vidIns.src = rawAudioUrl(ins.src);
     stageBadge.style.display = 'block';
     stageBadge.textContent = S.getClipLabel ? S.getClipLabel('insert', ins) : (ins.id || 'Insert');
     updateTransformBox();
@@ -2192,6 +2623,7 @@ window.PreviewEngine = (() => {
     if (!activeInsert) return;
     activeInsert = null;
     previewReqToken++;
+    vidIns.onplaying = null;
     vidIns.onloadedmetadata = null;
     vidIns.onerror = null;
     vidIns.pause();
@@ -2219,56 +2651,170 @@ window.PreviewEngine = (() => {
     return false;
   }
 
-  function syncUnderlayVideo(t, underInfo, underEff, shuttleAbs, forceSeek, fastScrub, highSpeedGlobal) {
-    if (!bgUnderVid || !underInfo || !underEff) return;
+  function syncUnderlayVideo(t, underInfo, underEff, shuttleAbs, forceSeek, fastScrub, highSpeedGlobal, topShot = null, hideActiveForCushion = false) {
+    if (!bgUnderA || !bgUnderB || !underInfo || !underEff) return;
     const underShot = underInfo.shot;
     const uUrl = underEff.url;
     const uSpeed = underShot.kind === 'cam' ? 1.0 : clamp(Number(underShot.speed ?? 1), 0.25, 4.0);
     const uBase = underShot.kind === 'cam' ? S.voToRaw(t) : Math.max(0, (underShot.in || 0) + (t - underInfo.start) * uSpeed);
-    const uDur = (isFinite(bgUnderVid.duration) && bgUnderVid.duration > 0) ? bgUnderVid.duration : 0;
     const uLoop = underShot.kind !== 'cam' && !!underShot.loop;
-    bgUnderVid.loop = uLoop;
-    const uTarget = (uLoop && uDur > 0.1) ? (uBase % uDur) : uBase;
-    if (curUnderSrc !== uUrl) {
-      curUnderSrc = uUrl;
-      pendingUnderTime = uTarget;
-      bgUnderVid.src = uUrl;
-    } else if (bgUnderVid.readyState >= 1) {
+
+    const sbIdx = 1 - underSlot;
+    const actU0 = curUnder(), sbU0 = standUnder();
+    const uDurSb = (curUnderSrc[sbIdx] === uUrl && isFinite(sbU0.duration) && sbU0.duration > 0) ? sbU0.duration : 0;
+    const uTarget0 = (uLoop && uDurSb > 0.1) ? (uBase % uDurSb) : uBase;
+
+    // Instant A/B double-buffer swap if standby underlay ALREADY has this URL decoded (or same URL pre-seeked)!
+    const sbHasU = curUnderSrc[sbIdx] === uUrl && sbU0.readyState >= 2 && !sbU0.seeking;
+    const actFarU = curUnderSrc[underSlot] === uUrl && Math.abs((actU0.currentTime || 0) - uTarget0) > 1.2;
+    const sbNearU = sbHasU && Math.abs((sbU0.currentTime || 0) - uTarget0) < 1.5;
+    if ((curUnderSrc[underSlot] !== uUrl && sbHasU) || (actFarU && sbNearU)) {
+      if (!actU0.paused) actU0.pause();
+      underSlot = sbIdx;
+    }
+
+    const actU = curUnder(), sbU = standUnder();
+    const newSbIdx = 1 - underSlot;
+    // Non-destructive staging: if active underlay already has a decoded frame of a DIFFERENT clip,
+    // NEVER wipe its `.src` to black! Stage the new URL in standby until readyState >= 2 && !seeking!
+    const stagingInStandby = !forceSeek && curUnderSrc[underSlot] !== uUrl && actU.readyState >= 2;
+    if (stagingInStandby) {
+      sbU.muted = true;
+      sbU.loop = uLoop;
+      if (!sbU.paused) sbU.pause();
+      if (curUnderSrc[newSbIdx] !== uUrl) {
+        curUnderSrc[newSbIdx] = uUrl;
+        pendingUnderTime[newSbIdx] = uTarget0;
+        sbU.src = uUrl;
+      } else if (sbU.readyState >= 1 && Math.abs((sbU.currentTime || 0) - uTarget0) > 0.25 && !sbU.seeking) {
+        try { sbU.currentTime = uTarget0; } catch {}
+      }
+      setStyle(sbU, 'display', 'none');
+      setStyle(actU, 'zIndex', '1');
+      setStyle(actU, 'display', hideActiveForCushion ? 'none' : 'block');
+      return;
+    }
+
+    // Hide standby underlay now that active owns this shot
+    setStyle(sbU, 'display', 'none');
+    setStyle(sbU, 'zIndex', '');
+    if (!sbU.paused) sbU.pause();
+
+    const uDur = (curUnderSrc[underSlot] === uUrl && isFinite(actU.duration) && actU.duration > 0) ? actU.duration : 0;
+    actU.loop = uLoop;
+    let uTarget = (uLoop && uDur > 0.1) ? (uBase % uDur) : uBase;
+    if (!uLoop && uDur > 0.1) uTarget = Math.min(uTarget, Math.max(0, uDur - 0.04));
+
+    if (curUnderSrc[underSlot] !== uUrl) {
+      curUnderSrc[underSlot] = uUrl;
+      pendingUnderTime[underSlot] = uTarget;
+      actU.src = uUrl;
+    } else if (actU.readyState >= 1) {
       const tolU = S.state.playing ? 0.35 : 0.04;
-      if (forceSeek || Math.abs((bgUnderVid.currentTime || 0) - uTarget) > tolU) {
+      if (forceSeek || Math.abs((actU.currentTime || 0) - uTarget) > tolU) {
         try {
-          if (fastScrub && typeof bgUnderVid.fastSeek === 'function') bgUnderVid.fastSeek(uTarget);
-          else bgUnderVid.currentTime = uTarget;
+          if (fastScrub && typeof actU.fastSeek === 'function') actU.fastSeek(uTarget);
+          else actU.currentTime = uTarget;
         } catch {}
       }
     } else {
-      pendingUnderTime = uTarget;
+      pendingUnderTime[underSlot] = uTarget;
     }
     const uRate = clamp(uSpeed * shuttleAbs, 0.25, 4.0);
-    if (Math.abs(bgUnderVid.playbackRate - uRate) > 0.015) bgUnderVid.playbackRate = uRate;
+    if (Math.abs(actU.playbackRate - uRate) > 0.015) actU.playbackRate = uRate;
+    const uShotDur = Math.max(0.1, underInfo.end - underInfo.start);
+    const uLocalT = clamp(t - underInfo.start, 0, uShotDur);
+    applyClipVisuals(actU, underShot, uLocalT, uShotDur, { isPhoto: false, isPip: true });
+    setStyle(actU, 'zIndex', '1');
+    setStyle(actU, 'display', hideActiveForCushion ? 'none' : 'block');
     const allowUnderAudio = underShot.kind === 'video' && !!underShot.audio_bed && !underShot.disabled && !underShot.reversed && !activeInsert && !highSpeedGlobal && !!audioCtx;
-    bgUnderVid.muted = !allowUnderAudio;
-    if (S.state.playing && !activeInsert && bgUnderVid.paused) bgUnderVid.play().catch(() => {});
-    if ((!S.state.playing || activeInsert) && !bgUnderVid.paused) bgUnderVid.pause();
+    actU.muted = !allowUnderAudio;
+    const uAtEnd = !uLoop && (actU.ended || (uDur > 0.1 && (actU.currentTime || 0) >= uDur - 0.04));
+    if (S.state.playing && !activeInsert && actU.paused && !uAtEnd) actU.play().catch(() => {});
+    if ((!S.state.playing || activeInsert) && !actU.paused) actU.pause();
+
+    // Lookahead preload the NEXT main shot underneath this overlay into standby underlay slot!
+    if (!fastScrub && topShot && underInfo.end < S.totalDuration() - 0.05 && (S.state.playing || underInfo.end - t < 4.5)) {
+      preloadUnderlayForShot(underInfo.end + 0.05, topShot, null);
+    }
   }
 
   function syncAudioAndMixer(t, forceSeek, allowDriftSeek, shuttleAbs) {
+    if (S.state.playing && audioCtx && audioCtx.state === 'suspended') {
+      try { audioCtx.resume()?.catch?.(() => {}); } catch {}
+    }
     if (voAudio && audioCtx && !activeInsert) {
       const targetVo = voUrl();
+      const voLen = Number(S.state.project?.meta?.vo_len_s) || 0;
+      const vc = S.voClipAt ? S.voClipAt(t) : null;
+      const activeVo = !!(vc && !vc.disabled && voLen > 0);
+      const clampedT = activeVo ? voSourceTimeFor(vc, t) : 0;
       if (curVoUrl !== targetVo) {
         curVoUrl = targetVo;
-        voAudio.src = targetVo;
+        preloadedVoKey = '';
+        lastVoClipId = '';
+        if (activeVo) pendingVoTime = clampedT;
+        if (voDecks.length === 2) {
+          voDecks.forEach(d => { if (!d.el.paused) d.el.pause(); d.el.src = targetVo; });
+        } else {
+          voAudio.src = targetVo;
+        }
       }
+
+      // Seamless dual-deck VO swap when crossing between adjacent vo_clips!
+      if (activeVo && vc.id !== lastVoClipId) {
+        const prevVcId = lastVoClipId;
+        lastVoClipId = vc.id;
+        if (!forceSeek && prevVcId && voDecks.length === 2) {
+          const oldDeck = voDecks[voDeckIdx];
+          const sbIdx = 1 - voDeckIdx;
+          const sbDeck = voDecks[sbIdx];
+          if (sbDeck.el.readyState >= 2 && !sbDeck.el.seeking && Math.abs((sbDeck.el.currentTime || 0) - clampedT) < 0.25) {
+            if (sbDeck.pauseTimer) { clearTimeout(sbDeck.pauseTimer); sbDeck.pauseTimer = null; }
+            setVoDeckGain(oldDeck, 0, 0.006);
+            if (oldDeck.pauseTimer) clearTimeout(oldDeck.pauseTimer);
+            oldDeck.pauseTimer = setTimeout(() => {
+              oldDeck.pauseTimer = null;
+              if (voDecks[voDeckIdx] !== oldDeck && !oldDeck.el.paused) oldDeck.el.pause();
+            }, 26);
+            voDeckIdx = sbIdx;
+            voAudio = sbDeck.el;
+            if (nodes.vo) nodes.vo.el = voAudio;
+            setVoDeckGain(sbDeck, 1, 0.006);
+            if (S.state.playing && sbDeck.el.paused) sbDeck.el.play().catch(() => {});
+            anchorClock(t, S.state.shuttleRate || 1);
+          }
+        }
+      } else if (!activeVo) {
+        lastVoClipId = '';
+      }
+
       voAudio.playbackRate = Math.max(0.5, Math.min(2.0, shuttleAbs));
-      if (forceSeek || (allowDriftSeek && Math.abs((voAudio.currentTime || 0) - t) > 0.22)) {
-        try { voAudio.currentTime = Math.min(t, S.state.project?.meta?.vo_len_s || t); } catch {}
+      if (activeVo) {
+        if (voAudio.readyState < 1) {
+          if (forceSeek || pendingVoTime === null) pendingVoTime = clampedT;
+        } else {
+          // When voAudio IS the master clock, never hard-seek it mid-playback (prevents pops & Bluetooth re-buffer lag)
+          const needVoSeek = forceSeek || (clockMode !== 'vo' && allowDriftSeek && Math.abs((voAudio.currentTime || 0) - clampedT) > 0.18);
+          if (needVoSeek) {
+            try { voAudio.currentTime = clampedT; } catch {}
+          }
+        }
+        if (voDecks.length === 2) {
+          const curDeck = voDecks[voDeckIdx];
+          if (curDeck.pauseTimer) { clearTimeout(curDeck.pauseTimer); curDeck.pauseTimer = null; }
+          setVoDeckGain(curDeck, 1, 0.006);
+          preloadNextVoClip(vc);
+        }
+        if (S.state.playing && voAudio.paused) voAudio.play().catch(() => {});
+        if (!S.state.playing && !voAudio.paused) voAudio.pause();
+      } else {
+        if (!voAudio.paused) voAudio.pause();
       }
-      if (S.state.playing && voAudio.paused && (S.state.project?.meta?.vo_len_s || 0) > 0) voAudio.play().catch(() => {});
-      if ((!S.state.playing || (S.state.project?.meta?.vo_len_s || 0) <= 0) && !voAudio.paused) voAudio.pause();
     }
     if (audioCtx && !activeInsert) {
-      syncAudioPool(musicPool, S.state.project?.music_clips, t, forceSeek, allowDriftSeek, shuttleAbs);
-      syncAudioPool(sfxPool, S.state.project?.sfx_clips, t, forceSeek, allowDriftSeek, shuttleAbs);
+      syncAudioPool(musicPool, S.state.project?.music_clips, t, forceSeek, allowDriftSeek, shuttleAbs, 'aud_1');
+      syncAudioPool(sfxPool, S.state.project?.sfx_clips, t, forceSeek, allowDriftSeek, shuttleAbs, 'aud_2');
     } else if (activeInsert) {
       pauseAllAudioPools();
     }
@@ -2332,7 +2878,7 @@ window.PreviewEngine = (() => {
       setStyle(vidA, 'display', 'none');
       setStyle(vidB, 'display', 'none');
       setStyle(imgStage, 'display', 'none');
-      if (bgUnderVid) { setStyle(bgUnderVid, 'display', 'none'); if (!bgUnderVid.paused) bgUnderVid.pause(); }
+      hideAllUnderlays();
       if (bgBlurDiv) setStyle(bgBlurDiv, 'display', 'none');
       if (fxVignette) setStyle(fxVignette, 'display', 'none');
       if (fxOverlay) setStyle(fxOverlay, 'display', 'none');
@@ -2357,17 +2903,43 @@ window.PreviewEngine = (() => {
 
     currentShotInfo = info;
     const s = info.shot;
+    const eff = s.kind === 'cam' ? { url: camUrl(), isCutout: false, isImg: false, rawSrc: '' } : effectiveShotMedia(s);
+    const curShotKind = eff.isImg ? 'img' : 'video';
     const shotSwitched = lastActiveShotId !== s.id;
-    if (shotSwitched) {
-      lastActiveShotId = s.id;
-      previewReqToken++;
-      armSyncGuard(250);
-    }
     const dur = Math.max(0.1, info.end - info.start);
     const localT = t - info.start;
 
     // Incoming between-clip transition & smooth fade curve (overlay-aware so pegboard/underlay never blacks out)
     const trState = evalTransition(s, localT, dur);
+    const trName = String(s.transition || 'none').toLowerCase();
+    const isBlendTr = !!(trState && ['dissolve', 'crossfade', 'wipe_left', 'wipe_right', 'slide_left', 'slide_right', 'zoom'].includes(trName));
+    if (shotSwitched) {
+      if (!forceSeek && !fastScrub && isBlendTr && prevShotKind) {
+        if (prevShotWasOverlay) {
+          // Leaving a transparent overlay: standby holds the cutout WebM, NOT the outgoing main scene!
+          // Dissolve from active underlay video (or photo imgStage), never from the cutout WebM.
+          const uAct = curUnder();
+          crossfadeFromKind = (uAct && curUnderSrc[underSlot] && uAct.readyState >= 2) ? 'underlay_vid' : 'img';
+          crossfadeHasStandby = false;
+        } else {
+          crossfadeFromKind = prevShotKind;
+          crossfadeHasStandby = (prevShotKind !== curShotKind);
+        }
+        crossfadeShotId = s.id;
+      } else {
+        crossfadeFromKind = '';
+        crossfadeShotId = '';
+        crossfadeHasStandby = false;
+      }
+      lastActiveShotId = s.id;
+      prevShotKind = curShotKind;
+      previewReqToken++;
+      armSyncGuard(250);
+    } else if (!isBlendTr && crossfadeShotId === s.id) {
+      crossfadeFromKind = '';
+      crossfadeShotId = '';
+    }
+    const inCrossfade = !!(isBlendTr && crossfadeShotId === s.id && crossfadeFromKind);
     const fi = Math.max(0, Number(s.fade_in_s) || 0);
     const fo = Math.max(0, Number(s.fade_out_s) || 0);
     const fCurve = s.fade_curve || 'smooth';
@@ -2376,7 +2948,6 @@ window.PreviewEngine = (() => {
     if (fi > 0.02 && localT < fi) fadeFactor *= fadeFn(clamp(localT / fi, 0, 1), fCurve);
     if (fo > 0.02 && dur - localT < fo) fadeFactor *= fadeFn(clamp((dur - localT) / fo, 0, 1), fCurve);
 
-    const eff = s.kind === 'cam' ? { url: camUrl(), isCutout: false, isImg: false, rawSrc: '' } : effectiveShotMedia(s);
     const preEval = evalClipPropsSafe(s, localT, dur);
     const bgModeReq = String(s.bg_mode || S.state.project?.bg_mode || 'black').toLowerCase();
     const wantsUnderlay = bgModeReq !== 'color' && bgModeReq !== 'blur' && (shotNeedsUnderlay(s, eff, preEval, trState) || fadeFactor < 0.995);
@@ -2385,10 +2956,12 @@ window.PreviewEngine = (() => {
     const underEff = underShot
       ? (underShot.kind === 'cam' ? { url: camUrl(), isImg: false } : effectiveShotMedia(underShot))
       : null;
-    const hasVideoUnderlay = !!(underEff && !underEff.isImg && bgUnderVid);
-    const overlayFade = hasVideoUnderlay ? fadeFactor : 1;
+    const hasVideoUnderlay = !!(underEff && !underEff.isImg && bgUnderA && bgUnderB);
+    const hasPhotoUnderlay = !!(underEff && underEff.isImg && imgStage && !eff.isImg);
+    prevShotWasOverlay = !!(hasVideoUnderlay || hasPhotoUnderlay || eff.isCutout);
+    const overlayFade = (hasVideoUnderlay || hasPhotoUnderlay) ? fadeFactor : 1;
 
-    let dark = hasVideoUnderlay ? 0 : (1 - fadeFactor);
+    let dark = (hasVideoUnderlay || hasPhotoUnderlay) ? 0 : (1 - fadeFactor);
     if (trState && trState.curtainDark > dark) dark = trState.curtainDark;
     const whiteFlash = trState?.flashWhite || 0;
     if (s.disabled) dark = 1;
@@ -2401,7 +2974,21 @@ window.PreviewEngine = (() => {
     }
 
     if (eff.isImg) {
-      setStyle(vidA, 'display', 'none'); setStyle(vidB, 'display', 'none'); setStyle(imgStage, 'display', 'block');
+      const keepVidBehind = inCrossfade && crossfadeFromKind === 'video' && !hasVideoUnderlay;
+      if (keepVidBehind) {
+        const outV = curVid(), otherV = standVid();
+        setStyle(outV, 'display', 'block');
+        setStyle(outV, 'zIndex', '1');
+        setStyle(outV, 'opacity', '1');
+        setStyle(otherV, 'display', 'none');
+        if (!otherV.paused) otherV.pause();
+        outV.muted = true;
+      } else {
+        setStyle(vidA, 'display', 'none'); setStyle(vidB, 'display', 'none');
+        if (!vidA.paused) vidA.pause();
+        if (!vidB.paused) vidB.pause();
+      }
+      setStyle(imgStage, 'display', 'block');
       if (revBadge) setStyle(revBadge, 'display', 'none');
       imgStage.dataset.cutoutRaw = eff.isCutout ? eff.rawSrc : '';
       if (imgStage.dataset.src !== eff.url) {
@@ -2416,18 +3003,25 @@ window.PreviewEngine = (() => {
       }
       const imgReady = imgStage.complete && imgStage.naturalWidth > 0;
       let transparentBg = false;
+      const uActImg = curUnder();
+      const keepUnderlayBehindImg = inCrossfade && crossfadeFromKind === 'underlay_vid' && !hasVideoUnderlay && uActImg && uActImg.readyState >= 2;
       if (hasVideoUnderlay) {
         transparentBg = true;
         setStyle(bgBlurDiv, 'display', 'none');
         setStyle(stageEl, 'background', '#000');
-        setStyle(bgUnderVid, 'display', 'block');
         setStyle(imgStage, 'zIndex', '2');
-        syncUnderlayVideo(t, underInfo, underEff, shuttleAbs, forceSeek, fastScrub, highSpeedGlobal);
+        syncUnderlayVideo(t, underInfo, underEff, shuttleAbs, forceSeek, fastScrub, highSpeedGlobal, s, false);
+      } else if (keepUnderlayBehindImg) {
+        transparentBg = true;
+        const uSbImg = standUnder();
+        if (uSbImg) { setStyle(uSbImg, 'display', 'none'); if (!uSbImg.paused) uSbImg.pause(); }
+        setStyle(uActImg, 'display', 'block');
+        setStyle(uActImg, 'zIndex', '1');
+        setStyle(uActImg, 'opacity', '1');
+        uActImg.muted = true;
+        setStyle(imgStage, 'zIndex', '2');
       } else {
-        if (bgUnderVid) {
-          setStyle(bgUnderVid, 'display', 'none');
-          if (!bgUnderVid.paused) bgUnderVid.pause();
-        }
+        hideAllUnderlays();
         setStyle(imgStage, 'zIndex', '');
         transparentBg = applyCanvasBackground(s, imgStage, eff.url);
       }
@@ -2447,9 +3041,13 @@ window.PreviewEngine = (() => {
         const curF = targetEl.style.filter;
         const shd = 'drop-shadow(0 18px 34px rgba(0,0,0,0.68))';
         setStyle(targetEl, 'filter', (curF && curF !== 'none') ? `${curF} ${shd}` : shd);
+      } else if (keepVidBehind) {
+        setStyle(imgStage, 'zIndex', '2');
       }
-      if (!vidA.paused) vidA.pause();
-      if (!vidB.paused) vidB.pause();
+      if (!keepVidBehind) {
+        if (!vidA.paused) vidA.pause();
+        if (!vidB.paused) vidB.pause();
+      }
     } else {
       const targetUrl = eff.url;
       const normT = clamp(localT / dur, 0, 1);
@@ -2462,45 +3060,134 @@ window.PreviewEngine = (() => {
       const highSpeed = effSpeed > 4.0;
       const isForward = shuttleRate > 0 && !isRev;
 
-      // Instant A/B double-buffer swap if standby slot ALREADY has this shot loaded!
-      const didSwap = curVideoSrc[activeSlot] !== targetUrl && curVideoSrc[1 - activeSlot] === targetUrl;
-      if (didSwap) {
-        const old = curVid();
-        if (!old.paused) old.pause();
-        activeSlot = 1 - activeSlot;
-        if (!shotSwitched) previewReqToken++;
-        armSyncGuard(250);
-      }
-
-      const active = curVid(), standby = standVid();
-      active.dataset.cutoutRaw = eff.isCutout ? eff.rawSrc : '';
-      active.loop = activeLoop;
-      if (didSwap || (shotSwitched && curVideoSrc[activeSlot] === targetUrl && !active.seeking)) {
-        active.dataset.reqToken = String(previewReqToken);
-      }
-      setStyle(imgStage, 'display', 'none');
-      setStyle(imgStage, 'zIndex', '');
-      setStyle(active, 'display', 'block');
-      setStyle(standby, 'display', 'none');
-      setStyle(standby, 'visibility', 'visible');
-      setStyle(standby, 'zIndex', '');
-      if (!standby.paused) standby.pause();
-
+      const preActive = curVid();
       let targetTime;
       if (s.kind === 'cam') {
         targetTime = S.voToRaw(t);
       } else if (isRev) {
         const srcIn = Math.max(0, s.in || 0);
         const totalSrcDur = hasCurve ? integrateSpeedCurve(s, dur, dur) : dur * baseSpeed;
-        const vidDur = (isFinite(active.duration) && active.duration > 0) ? active.duration : Infinity;
+        const vidDur = (isFinite(preActive.duration) && preActive.duration > 0) ? preActive.duration : Infinity;
         const sourceEnd = Math.min(srcIn + totalSrcDur, vidDur);
         const curOffset = hasCurve ? integrateSpeedCurve(s, localT, dur) : localT * instSpeed;
         targetTime = clamp(sourceEnd - curOffset, 0, sourceEnd);
       } else {
         const curOffset = hasCurve ? integrateSpeedCurve(s, localT, dur) : localT * baseSpeed;
         targetTime = Math.max(0, (s.in || 0) + curOffset);
-        const vDur = (isFinite(active.duration) && active.duration > 0) ? active.duration : 0;
+        const vDur = (isFinite(preActive.duration) && preActive.duration > 0) ? preActive.duration : 0;
         if (activeLoop && vDur > 0.1) targetTime = targetTime % vDur;
+        else if (!activeLoop && vDur > 0.1) targetTime = Math.min(targetTime, Math.max(0, vDur - 0.04));
+      }
+
+      // Instant A/B double-buffer swap if standby slot ALREADY has this shot loaded & decoded
+      const sbSlotEl = standVid();
+      const sbHasUrl = curVideoSrc[1 - activeSlot] === targetUrl;
+      const sbDecoded = sbHasUrl && sbSlotEl.readyState >= 2 && !sbSlotEl.seeking;
+      const sbNearTarget = sbDecoded && Math.abs((sbSlotEl.currentTime || 0) - targetTime) < 1.2;
+      const actFarFromTarget = shotSwitched && curVideoSrc[activeSlot] === targetUrl && Math.abs((curVid().currentTime || 0) - targetTime) > 0.30;
+      const didSwap = (curVideoSrc[activeSlot] !== targetUrl && (sbDecoded || (sbHasUrl && curVid().readyState < 2))) || (actFarFromTarget && sbNearTarget);
+      if (didSwap) {
+        const old = curVid();
+        if (!old.paused) old.pause();
+        activeSlot = 1 - activeSlot;
+        if (inCrossfade && crossfadeFromKind === 'video') crossfadeHasStandby = true;
+        if (!shotSwitched) previewReqToken++;
+        armSyncGuard(250);
+      }
+
+      // Non-destructive cold-load staging for main video cuts: NEVER wipe a visible decoded video's `.src` to black!
+      const coldStagingInStandby = !didSwap && !forceSeek && !fastScrub && !hasVideoUnderlay && !eff.isCutout
+        && curVideoSrc[activeSlot] !== targetUrl && curVid().readyState >= 2 && !curVid().dataset.cutoutRaw;
+      if (coldStagingInStandby) {
+        const sbIdx = 1 - activeSlot;
+        const sb = standVid();
+        sb.loop = activeLoop;
+        if (!sb.paused) sb.pause();
+        const stageTime = targetTime + 0.18;
+        if (curVideoSrc[sbIdx] !== targetUrl) {
+          setSlotMedia(sbIdx, targetUrl, stageTime, false, false, true);
+        } else if (!sb.seeking && sb.readyState >= 1 && Math.abs((sb.currentTime || 0) - stageTime) > 1.0) {
+          seekVideoEl(sb, stageTime, false, 0);
+        }
+        setStyle(sb, 'display', 'none');
+        setStyle(curVid(), 'display', 'block');
+        setStyle(curVid(), 'visibility', 'visible');
+        syncPipOverlay(t, forceSeek, fastScrub, allowDriftSeek, shuttleAbs);
+        renderGraphicsLayer();
+        renderTextOverlays(t);
+        updateTransformBox();
+        syncAudioAndMixer(t, forceSeek, allowDriftSeek, shuttleAbs);
+        return;
+      }
+
+      const active = curVid(), standby = standVid();
+      const keepStandbyVid = inCrossfade && crossfadeFromKind === 'video' && crossfadeHasStandby && !hasVideoUnderlay && curVideoSrc[1 - activeSlot];
+      // Zero-black-flash cushion: when an alpha WebM overlay starts over `main`, check BOTH underlay slots first!
+      const uActNow = curUnder(), uSbNow = standUnder();
+      const anyUnderReady = !!(hasVideoUnderlay && (
+        (curUnderSrc[underSlot] === underEff.url && uActNow && uActNow.readyState >= 2 && !uActNow.seeking) ||
+        (curUnderSrc[1 - underSlot] === underEff.url && uSbNow && uSbNow.readyState >= 2 && !uSbNow.seeking)
+      ));
+      const underNotReady = !!(hasVideoUnderlay && !anyUnderReady);
+      const standbyIsUnderCushion = !!(hasVideoUnderlay && underNotReady && curVideoSrc[1 - activeSlot] === underEff.url && standby.readyState >= 2);
+      const keepImgBehind = (inCrossfade && crossfadeFromKind === 'img' && !hasVideoUnderlay && imgStage.dataset.src) || hasPhotoUnderlay;
+      active.dataset.cutoutRaw = eff.isCutout ? eff.rawSrc : '';
+      active.loop = activeLoop;
+      if (didSwap || (shotSwitched && curVideoSrc[activeSlot] === targetUrl && !active.seeking)) {
+        active.dataset.reqToken = String(previewReqToken);
+      }
+      if (hasPhotoUnderlay) {
+        if (imgStage.dataset.src !== underEff.url) {
+          imgStage.dataset.src = underEff.url;
+          const preImg = preloadedImgs.get(underEff.url);
+          imgStage.src = (preImg && preImg.complete && preImg.naturalWidth > 0) ? (preImg.currentSrc || preImg.src) : underEff.url;
+        }
+        setStyle(imgStage, 'display', 'block');
+        setStyle(imgStage, 'visibility', 'visible');
+        setStyle(imgStage, 'zIndex', '1');
+        const uDurP = Math.max(0.1, underInfo.end - underInfo.start);
+        applyClipVisuals(imgStage, underShot, clamp(t - underInfo.start, 0, uDurP), uDurP, { isPhoto: true, isPip: true });
+        setStyle(active, 'zIndex', '2');
+      } else if (keepImgBehind) {
+        setStyle(imgStage, 'display', 'block');
+        setStyle(imgStage, 'zIndex', '1');
+        setStyle(imgStage, 'opacity', '1');
+        setStyle(active, 'zIndex', '2');
+      } else {
+        setStyle(imgStage, 'display', 'none');
+        setStyle(imgStage, 'zIndex', '');
+      }
+      setStyle(active, 'display', 'block');
+      if (keepStandbyVid) {
+        // True cinema A->B cross-dissolve: keep outgoing video live underneath incoming video!
+        // Never call play() on an ended video (HTML5 would rewind to frame 0 and flash!).
+        const sbAtEnd = !standby.loop && (standby.ended || (isFinite(standby.duration) && standby.duration > 0.1 && (standby.currentTime || 0) >= standby.duration - 0.05));
+        setStyle(standby, 'display', 'block');
+        setStyle(standby, 'visibility', 'visible');
+        setStyle(standby, 'zIndex', '1');
+        setStyle(standby, 'opacity', '1');
+        standby.muted = true;
+        if (S.state.playing && !activeInsert && standby.paused && !sbAtEnd) standby.play().catch(() => {});
+        setStyle(active, 'zIndex', '2');
+      } else if (standbyIsUnderCushion) {
+        // Hold live decoded `main` frame underneath while bgUnderVid seeks/decodes -> zero black flash!
+        const sbAtEnd = !standby.loop && (standby.ended || (isFinite(standby.duration) && standby.duration > 0.1 && (standby.currentTime || 0) >= standby.duration - 0.05));
+        setStyle(standby, 'display', 'block');
+        setStyle(standby, 'visibility', 'visible');
+        setStyle(standby, 'zIndex', '0');
+        setStyle(standby, 'opacity', '1');
+        standby.muted = true;
+        if (S.state.playing && !activeInsert && standby.paused && !sbAtEnd) standby.play().catch(() => {});
+      } else {
+        setStyle(standby, 'display', 'none');
+        setStyle(standby, 'visibility', 'visible');
+        setStyle(standby, 'zIndex', '');
+        if (!standby.paused) standby.pause();
+      }
+
+      // Re-clamp loop duration if activeSlot just swapped to a different video element
+      if (didSwap && !isRev && activeLoop && isFinite(active.duration) && active.duration > 0.1) {
+        targetTime = targetTime % active.duration;
       }
 
       // Mute video/game audio cleanly on cam, reverse, missing audioCtx, or > 4.0x effective speed
@@ -2516,8 +3203,9 @@ window.PreviewEngine = (() => {
         }
       } else {
         // Disable setSlotMedia's naive 0.30s jump during forward playback; dynamic drift corrector owns it
+        const cutSeekThresh = didSwap ? 0.35 : 0.12;
         const needsCutSeek = shotSwitched && !forceSeek && curVideoSrc[activeSlot] === targetUrl
-          && active.readyState >= 1 && Math.abs((active.currentTime || 0) - targetTime) > 0.12;
+          && active.readyState >= 1 && Math.abs((active.currentTime || 0) - targetTime) > cutSeekThresh;
         const useNaiveAutoSeek = !S.state.playing || fastScrub || !isForward;
         setSlotMedia(activeSlot, targetUrl, targetTime, forceSeek || needsCutSeek, fastScrub, useNaiveAutoSeek);
         if (forceSeek || needsCutSeek) lastCorrectiveSeekTs = now;
@@ -2549,16 +3237,31 @@ window.PreviewEngine = (() => {
         transparentBg = true;
         setStyle(bgBlurDiv, 'display', 'none');
         setStyle(stageEl, 'background', '#000');
-        setStyle(bgUnderVid, 'display', 'block');
+        setStyle(active, 'background', 'transparent');
         setStyle(active, 'zIndex', '2');
-        syncUnderlayVideo(t, underInfo, underEff, shuttleAbs, forceSeek, fastScrub, highSpeedGlobal);
+        syncUnderlayVideo(t, underInfo, underEff, shuttleAbs, forceSeek, fastScrub, highSpeedGlobal, s, standbyIsUnderCushion);
       } else {
-        if (bgUnderVid) {
-          setStyle(bgUnderVid, 'display', 'none');
-          if (!bgUnderVid.paused) bgUnderVid.pause();
+        // Exit cushion / overlay-to-main dissolve: keep outgoing active underlay underneath (never the cutout WebM!)
+        const uActExit = curUnder(), uSbExit = standUnder();
+        const keepUnderDissolve = !!(inCrossfade && crossfadeFromKind === 'underlay_vid' && uActExit && uActExit.readyState >= 2);
+        const keepUnderExitCushion = !!(uActExit && curUnderSrc[underSlot] === targetUrl && uActExit.readyState >= 2 && (active.readyState < 2 || active.seeking) && Math.abs((uActExit.currentTime || 0) - targetTime) < 1.0);
+        if (keepUnderDissolve) {
+          if (uSbExit) { setStyle(uSbExit, 'display', 'none'); if (!uSbExit.paused) uSbExit.pause(); }
+          setStyle(uActExit, 'display', 'block');
+          setStyle(uActExit, 'zIndex', '1');
+          setStyle(uActExit, 'opacity', '1');
+          uActExit.muted = true;
+          setStyle(active, 'zIndex', '2');
+        } else if (keepUnderExitCushion) {
+          if (uSbExit) { setStyle(uSbExit, 'display', 'none'); if (!uSbExit.paused) uSbExit.pause(); }
+          setStyle(uActExit, 'display', 'block');
+          setStyle(uActExit, 'zIndex', '0');
+          setStyle(active, 'zIndex', '2');
+        } else {
+          hideAllUnderlays();
         }
-        setStyle(active, 'zIndex', '');
-        transparentBg = applyCanvasBackground(s, active, `${targetUrl}|${Math.floor(targetTime * 4)}`);
+        if (!keepStandbyVid && !keepImgBehind && !keepUnderExitCushion && !keepUnderDissolve) setStyle(active, 'zIndex', '');
+        transparentBg = (keepUnderDissolve || keepUnderExitCushion || hasPhotoUnderlay) ? true : applyCanvasBackground(s, active, `${targetUrl}|${Math.floor(targetTime * 4)}`);
       }
       const frameKey = `${targetUrl}|${(active.currentTime || 0).toFixed(3)}`;
       const ckActive = renderChromaKey(s, active, frameKey);
@@ -2576,13 +3279,16 @@ window.PreviewEngine = (() => {
       if (isRev) {
         if (!active.paused) active.pause();
       } else {
-        if (S.state.playing && !activeInsert && active.paused) active.play().catch(() => {});
+        // Never call play() on an ended non-looping video — HTML5 rewinds to 0.0s and flashes frame 0!
+        const atNonLoopEnd = !activeLoop && (active.ended || (isFinite(active.duration) && active.duration > 0.1 && (active.currentTime || 0) >= active.duration - 0.04));
+        if (S.state.playing && !activeInsert && active.paused && !atNonLoopEnd) active.play().catch(() => {});
         if ((!S.state.playing || activeInsert) && !active.paused) active.pause();
       }
     }
 
-    // Lookahead preload the next visible shot across all lanes silently into standby slot!
-    if (!fastScrub && (S.state.playing || info.end - t < 4.0)) {
+    // Lookahead preload the next visible shot across all lanes silently into standby slot (wait until crossfade or underlay cushion finishes!)
+    const uActChk = curUnder();
+    if (!fastScrub && !inCrossfade && !(hasVideoUnderlay && uActChk && (uActChk.readyState < 2 || uActChk.seeking)) && (S.state.playing || info.end - t < 4.0)) {
       preloadNextShot(info.end, s.id);
     }
 
@@ -2603,7 +3309,12 @@ window.PreviewEngine = (() => {
     if (!S.state.playing) return;
 
     if (activeInsert) {
-      if ((performance.now() - insStartedAt) / 1000 >= activeInsert.dur) {
+      if (vidIns) vidIns.muted = !!S.state.masterMuted;
+      const wallElapsed = (performance.now() - insStartedAt) / 1000;
+      const mediaReady = !!(vidIns && vidIns.readyState >= 2 && !vidIns.paused);
+      const mediaElapsed = mediaReady ? Math.max(0, (vidIns.currentTime || 0) - Number(activeInsert.in || 0)) : wallElapsed;
+      const timedOut = wallElapsed >= Number(activeInsert.dur || 0) + 4.0;
+      if (mediaElapsed >= Number(activeInsert.dur || 0) || timedOut) {
         const jumpTo = activeInsert.vo_at + 0.05;
         stopInsertPreview();
         S.state.playhead = jumpTo;
@@ -2622,12 +3333,16 @@ window.PreviewEngine = (() => {
     const curInfo = S.shotAt(prevT);
     const curSh = curInfo && curInfo.shot;
     const curIsVid = curSh && curSh.kind !== 'photo' && !IMG_EXT_RE.test(curSh.src || '');
-    const isStalled = !!(curIsVid && !curSh.reversed && activeV && curVideoSrc[activeSlot] && activeV.readyState < 2 && activeV.networkState === 2);
+    const voLen = Number(S.state.project?.meta?.vo_len_s) || 0;
+    const vidStalled = !!(curIsVid && !curSh.reversed && activeV && curVideoSrc[activeSlot] && activeV.readyState < 2 && activeV.networkState === 2);
+    const vcAtPrev = S.voClipAt ? S.voClipAt(prevT) : null;
+    const voStalled = !!(voAudio && voLen > 0 && vcAtPrev && !vcAtPrev.disabled && prevT < (Number(vcAtPrev.tl_start) + Number(vcAtPrev.dur)) - 0.1 && (voAudio.readyState < 2 || voAudio.seeking) && rate >= 0.5 && rate <= 2.0);
+    const isStalled = vidStalled || voStalled;
     if (isStalled) {
       const nowMs = performance.now();
       if (!stallStartedAt) stallStartedAt = nowMs;
-      if (nowMs - stallStartedAt < 2500) {
-        if (voAudio && !voAudio.paused) voAudio.pause();
+      if (nowMs - stallStartedAt < 1200) {
+        if (vidStalled && (nowMs - stallStartedAt > 750) && voAudio && !voAudio.paused) voAudio.pause();
         anchorClock(prevT, rate);
         rafId = requestAnimationFrame(tick);
         return;
@@ -2668,8 +3383,13 @@ window.PreviewEngine = (() => {
     armSyncGuard(250);
     stallStartedAt = 0;
     anchorClock(S.state.playhead, rate);
-    // Do NOT force-seek already-parked media on Play — starts instantaneously with zero stutter!
-    syncFrame(false, false);
+    // Avoid force-seeking already-parked ready media; only force-sync if audio/video isn't ready yet
+    const av = curVid();
+    const vcAtPlay = S.voClipAt ? S.voClipAt(S.state.playhead) : null;
+    const wantVoSrc = vcAtPlay ? voSourceTimeFor(vcAtPlay, S.state.playhead) : 0;
+    const needsInitSync = !!(voAudio && vcAtPlay && !vcAtPlay.disabled && (voAudio.readyState < 1 || Math.abs((voAudio.currentTime || 0) - wantVoSrc) > 0.35))
+      || !!(av && curVideoSrc[activeSlot] && av.readyState < 2);
+    syncFrame(needsInitSync, false);
     if (rafId) cancelAnimationFrame(rafId);
     rafId = requestAnimationFrame(tick);
   }
@@ -2688,7 +3408,11 @@ window.PreviewEngine = (() => {
     stopInsertPreview();
     if (rafId) cancelAnimationFrame(rafId);
     rafId = null;
-    [vidA, vidB, bgUnderVid, vidPip, voAudio].forEach(el => { if (el && !el.paused) el.pause(); });
+    [vidA, vidB, bgUnderA, bgUnderB, vidPip, voAudio, voAudioB].forEach(el => { if (el && !el.paused) el.pause(); });
+    for (const d of voDecks) {
+      if (d.pauseTimer) { clearTimeout(d.pauseTimer); d.pauseTimer = null; }
+      if (d.el && !d.el.paused) d.el.pause();
+    }
     pauseAllAudioPools();
     updateTransformBox();
     S.notify('playhead');
@@ -2753,51 +3477,142 @@ window.PreviewEngine = (() => {
       : (metaW > 0 && metaH > 0 ? metaW / metaH : 16 / 9);
     let w = availW, h = w / ratio;
     if (h > availH) { h = availH; w = h * ratio; }
+    // OpenCut preview zoom (fit vs 50..200% native viewport)
+    const pz = S.state.previewZoom || 'fit';
+    const isZoomed = pz !== 'fit' && Number(pz) > 0;
+    sc.classList.toggle('is-zoomed', isZoomed);
+    if (isZoomed) {
+      const zScale = Math.max(0.25, Math.min(3.0, Number(pz) / 100));
+      w = w * zScale;
+      h = h * zScale;
+    }
     stageEl.style.width = Math.floor(w) + 'px';
     stageEl.style.height = Math.floor(h) + 'px';
     const sz = document.getElementById('safe-zones-layer');
     if (sz) {
-      sz.style.display = S.state.safeZones ? 'block' : 'none';
+      const gm = S.state.guideMode || (S.state.safeZones ? 'safe' : 'off');
+      sz.style.display = gm === 'off' ? 'none' : 'block';
+      const showSafe = gm === 'safe' || gm === 'all';
+      const showThirds = gm === 'thirds' || gm === 'all';
+      const showCenter = gm === 'center' || gm === 'all';
+      const szA = sz.querySelector('.sz-action');
+      const szT = sz.querySelector('.sz-title');
       const vGuide = sz.querySelector('.sz-vertical');
-      if (vGuide) vGuide.style.display = ratio > 1.2 ? 'block' : 'none';
+      if (szA) szA.style.display = showSafe ? 'block' : 'none';
+      if (szT) szT.style.display = showSafe ? 'block' : 'none';
+      if (vGuide) vGuide.style.display = (showSafe && ratio > 1.2) ? 'block' : 'none';
+      const gt = document.getElementById('guide-thirds');
+      const gc = document.getElementById('guide-center');
+      if (gt) gt.style.display = showThirds ? 'block' : 'none';
+      if (gc) gc.style.display = showCenter ? 'block' : 'none';
     }
     updateTransformBox();
   }
 
   function wirePipDrag() {
-    let mode = null, corner = '', sx = 0, sy = 0, orig = null;
+    let mode = null, corner = '', sx = 0, sy = 0, orig = null, activePip = null, dragGeom = null, moved = false;
     pipHandle.addEventListener('mousedown', e => {
       e.stopPropagation();
+      e.preventDefault();
+      activePip = S.pipAt(S.state.playhead);
+      if (!activePip) return;
+      const activeId = activePip.id;
+      if (S.state.selected?.type !== 'pip' || S.state.selected?.id !== activeId) {
+        if (typeof S.selectSingle === 'function') S.selectSingle('pip', activeId);
+      }
       corner = e.target.dataset?.corner || '';
       mode = corner ? 'resize' : 'move';
-      sx = e.clientX; sy = e.clientY; orig = { ...S.state.project.pip_style };
+      sx = e.clientX; sy = e.clientY;
+      orig = resolvePipGeom(activePip);
+      dragGeom = { x_pct: orig.x_pct, y_pct: orig.y_pct, w_pct: orig.w_pct, h_pct: orig.h_pct };
+      moved = false;
       const rect = stageEl.getBoundingClientRect();
       const aspect = (orig.h_pct || 0.233) / Math.max(0.01, orig.w_pct || 0.233);
+      ensureFxLayers(); // guarantees the shared cyan guide lines exist
+      const guideX = document.getElementById('tbox-guide-x');
+      const guideY = document.getElementById('tbox-guide-y');
+      const setPipGuide = (el, pct) => {
+        if (!el) return;
+        if (pct === null) { el.style.display = 'none'; return; }
+        el.style.display = 'block';
+        if (el.classList.contains('v')) el.style.left = `${(pct * 100).toFixed(2)}%`;
+        else el.style.top = `${(pct * 100).toFixed(2)}%`;
+      };
       const onMove = ev => {
         const dx = (ev.clientX - sx) / Math.max(1, rect.width);
         const dy = (ev.clientY - sy) / Math.max(1, rect.height);
-        const ps = S.state.project.pip_style;
+        if (Math.abs(ev.clientX - sx) > 1 || Math.abs(ev.clientY - sy) > 1) moved = true;
+        // Grid lock: same cyan guides + thresholds as the clip transform box
+        const thX = 8 / Math.max(1, rect.width), thY = 8 / Math.max(1, rect.height);
+        const snapAxis = (start, size, th, lines) => {
+          // Try left/top edge, center and right/bottom edge against each guide line
+          let best = null;
+          for (const line of lines) {
+            for (const [off, val] of [[0, start], [size / 2, start + size / 2], [size, start + size]]) {
+              const d = Math.abs(val - line);
+              if (d <= th && (!best || d < best.d)) best = { d, start: line - off, line };
+            }
+          }
+          return best;
+        };
+        let gX = null, gY = null;
         if (mode === 'move') {
-          ps.x_pct = Math.max(0, Math.min(1 - ps.w_pct, +(orig.x_pct + dx).toFixed(4)));
-          ps.y_pct = Math.max(0, Math.min(1 - ps.h_pct, +(orig.y_pct + dy).toFixed(4)));
+          let nx = orig.x_pct + dx, ny = orig.y_pct + dy;
+          // Shift locks the drag to the dominant axis
+          if (ev.shiftKey) {
+            if (Math.abs(ev.clientX - sx) >= Math.abs(ev.clientY - sy)) ny = orig.y_pct;
+            else nx = orig.x_pct;
+          }
+          if (!ev.altKey) {
+            const bx = snapAxis(nx, dragGeom.w_pct, thX, [0, 0.5, 1]);
+            const by = snapAxis(ny, dragGeom.h_pct, thY, [0, 0.5, 1]);
+            if (bx) { nx = bx.start; gX = bx.line; }
+            if (by) { ny = by.start; gY = by.line; }
+          }
+          dragGeom.x_pct = Math.max(0, Math.min(1 - dragGeom.w_pct, +nx.toFixed(4)));
+          dragGeom.y_pct = Math.max(0, Math.min(1 - dragGeom.h_pct, +ny.toFixed(4)));
         } else {
           const isLeft = corner.includes('w');
           const isTop = corner.includes('n');
-          const nwRaw = isLeft ? (orig.w_pct - dx) : (orig.w_pct + dx);
           const maxW = isLeft ? (orig.x_pct + orig.w_pct) : (1 - orig.x_pct);
-          const nw = Math.max(0.10, Math.min(Math.min(0.55, maxW), +nwRaw.toFixed(4)));
+          let nwRaw = isLeft ? (orig.w_pct - dx) : (orig.w_pct + dx);
+          // Snap the dragged vertical edge to stage edges/center
+          if (!ev.altKey) {
+            const edge = isLeft ? (orig.x_pct + orig.w_pct - nwRaw) : (orig.x_pct + nwRaw);
+            for (const line of [0, 0.5, 1]) {
+              if (Math.abs(edge - line) <= thX) {
+                nwRaw = isLeft ? (orig.x_pct + orig.w_pct - line) : (line - orig.x_pct);
+                gX = line; break;
+              }
+            }
+          }
+          const nw = Math.max(0.10, Math.min(Math.min(0.60, maxW), +nwRaw.toFixed(4)));
           const nh = +(nw * aspect).toFixed(4);
           if (nh > 0.75) return;
-          ps.w_pct = nw; ps.h_pct = nh;
-          ps.x_pct = isLeft ? Math.max(0, +(orig.x_pct + (orig.w_pct - nw)).toFixed(4)) : orig.x_pct;
-          ps.y_pct = isTop ? Math.max(0, +(orig.y_pct + (orig.h_pct - nh)).toFixed(4)) : orig.y_pct;
-          if (ps.y_pct + ps.h_pct > 1) ps.y_pct = +(1 - ps.h_pct).toFixed(4);
+          dragGeom.w_pct = nw; dragGeom.h_pct = nh;
+          dragGeom.x_pct = isLeft ? Math.max(0, +(orig.x_pct + (orig.w_pct - nw)).toFixed(4)) : orig.x_pct;
+          dragGeom.y_pct = isTop ? Math.max(0, +(orig.y_pct + (orig.h_pct - nh)).toFixed(4)) : orig.y_pct;
+          if (dragGeom.y_pct + dragGeom.h_pct > 1) dragGeom.y_pct = +(1 - dragGeom.h_pct).toFixed(4);
+          if (gX !== null && Math.abs((isLeft ? dragGeom.x_pct : dragGeom.x_pct + nw) - gX) > 0.002) gX = null;
         }
-        applyPipStyle(S.pipAt(S.state.playhead));
+        setPipGuide(guideX, gX); setPipGuide(guideY, gY);
+        // Preview on a shallow clone so S.mutate records the pre-drag state for undo
+        applyPipStyle({ ...activePip, ...dragGeom });
       };
       const onUp = () => {
         window.removeEventListener('mousemove', onMove); window.removeEventListener('mouseup', onUp);
-        S.mutate(p => { p.pip_style = { ...S.state.project.pip_style }; }, 'pip_style', false);
+        setPipGuide(guideX, null); setPipGuide(guideY, null);
+        if (!moved) return;
+        const finalGeom = { ...dragGeom };
+        S.mutate(p => {
+          const target = (p.pip_windows || []).find(w => w.id === activeId);
+          if (!target) return;
+          target.x_pct = finalGeom.x_pct;
+          target.y_pct = finalGeom.y_pct;
+          target.w_pct = finalGeom.w_pct;
+          target.h_pct = finalGeom.h_pct;
+          if (mode === 'resize') delete target.scale;
+        }, 'pip_style', true);
       };
       window.addEventListener('mousemove', onMove); window.addEventListener('mouseup', onUp);
     });
@@ -2880,17 +3695,17 @@ window.PreviewEngine = (() => {
       });
     });
     imgStage?.addEventListener('load', () => {
-      const tok = Number(imgStage.dataset.reqToken || 0);
-      if (tok !== previewReqToken) return;
       const s = currentShotInfo?.shot;
+      const curEff = s ? effectiveShotMedia(s) : null;
+      // Only bail if the active shot no longer wants THIS image (prevents invisible photos when previewReqToken bumps mid-scrub)
+      if (!s || !curEff?.isImg || curEff.url !== imgStage.dataset.src) return;
       let replacedByCanvas = false;
-      if (s && effectiveShotMedia(s).isImg) {
+      if (curEff.isImg) {
         if ((s.bg_mode || S.state.project?.bg_mode) === 'blur') {
           lastBgDrawKey = '';
           applyCanvasBackground(s, imgStage, imgStage.dataset.src || '');
         }
         if (isChromaEnabled(s)) {
-          if (tok !== previewReqToken) return;
           lastCkKey = '';
           const dur = Math.max(0.1, currentShotInfo.end - currentShotInfo.start);
           const localT = S.state.playhead - currentShotInfo.start;
@@ -2947,12 +3762,19 @@ window.PreviewEngine = (() => {
         if (r === 'loaded' || r === 'external_reload') {
           failedCutoutSrcs.clear();
           lastActiveShotId = null;
+          prevShotKind = '';
+          prevShotWasOverlay = false;
+          crossfadeFromKind = '';
+          crossfadeShotId = '';
+          lastVoClipId = '';
+          preloadedVoKey = '';
           previewReqToken++;
           armSyncGuard(250);
           stallStartedAt = 0;
           if (r === 'loaded') {
             curVideoSrc = ['', ''];
-            curUnderSrc = '';
+            curUnderSrc = ['', ''];
+            pendingUnderTime = [null, null];
             preloadedKey = '';
             preloadedUnderKey = '';
             preloadedImgs.clear();
@@ -2960,6 +3782,7 @@ window.PreviewEngine = (() => {
             if (imgStage) imgStage.dataset.src = '';
             resetAudioPools();
             curVoUrl = '';
+            ensureVoElement();
             fitPlayer();
           }
           if (S.state.playing) anchorClock(S.state.playhead, S.state.shuttleRate || 1);

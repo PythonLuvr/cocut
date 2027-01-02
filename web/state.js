@@ -45,6 +45,7 @@ window.EditorState = (() => {
   function cloneProj() { return JSON.parse(JSON.stringify(state.project)); }
 
   function defaultLaneFor(type) {
+    if (type === 'vo') return 'vo';
     if (type === 'pip') return 'ov_cam';
     if (type === 'text') return 'ov_text';
     if (type === 'graphic') return 'ov_graphics';
@@ -57,6 +58,7 @@ window.EditorState = (() => {
   function ensureClipLanes(proj) {
     if (!proj) return;
     if (!Array.isArray(proj.custom_lanes)) proj.custom_lanes = [];
+    if (!Array.isArray(proj.muted_lanes)) proj.muted_lanes = [];
     if (!Array.isArray(proj.graphics)) proj.graphics = [];
     for (const c of (proj.pip_windows || [])) if (!c.lane) c.lane = defaultLaneFor('pip');
     for (const c of (proj.texts || [])) if (!c.lane) c.lane = defaultLaneFor('text');
@@ -64,6 +66,14 @@ window.EditorState = (() => {
     for (const c of (proj.inserts || [])) if (!c.lane) c.lane = defaultLaneFor('insert');
     for (const c of (proj.music_clips || [])) if (!c.lane) c.lane = defaultLaneFor('music');
     for (const c of (proj.sfx_clips || [])) if (!c.lane) c.lane = defaultLaneFor('sfx');
+    if (!Array.isArray(proj.vo_clips)) {
+      const voLen = Number(proj.meta?.vo_len_s) || 0;
+      proj.vo_clips = voLen > 0.05
+        ? [{ id: 'vo_main', lane: 'vo', tl_start: 0, in: 0, dur: round2(voLen), gain_db: 0, fade_in_s: 0, fade_out_s: 0 }]
+        : [];
+    } else {
+      for (const c of proj.vo_clips) if (!c.lane) c.lane = 'vo';
+    }
   }
 
   // Returns ordered list of non-empty overlay lane IDs (top to bottom) plus any user-added custom overlay lanes
@@ -98,6 +108,11 @@ window.EditorState = (() => {
     for (const c of (p.music_clips || [])) set.add(c.lane || 'aud_1');
     for (const c of (p.sfx_clips || [])) set.add(c.lane || 'aud_2');
     return [...set];
+  }
+
+  function isAudioLaneMuted(laneId) {
+    const ml = state.project?.muted_lanes;
+    return Array.isArray(ml) && ml.includes(laneId);
   }
 
   function addCustomLane(kind = 'ov') {
@@ -160,6 +175,7 @@ window.EditorState = (() => {
     state.project.graphics?.sort((a, b) => (a.start || 0) - (b.start || 0));
     state.project.music_clips?.sort((a, b) => (a.tl_start || 0) - (b.tl_start || 0));
     state.project.sfx_clips?.sort((a, b) => (a.tl_start || 0) - (b.tl_start || 0));
+    state.project.vo_clips?.sort((a, b) => (a.tl_start || 0) - (b.tl_start || 0));
     scheduleSave();
     notify(reason);
   }
@@ -184,34 +200,114 @@ window.EditorState = (() => {
     fetch('/api/lock', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'release' }) }).catch(() => {});
   }
 
-  function scheduleSave() {
-    if (state.dirtyTimer) clearTimeout(state.dirtyTimer);
-    state.dirtyTimer = setTimeout(async () => {
-      if (!state.project) return;
-      try {
-        const res = await fetch('/api/project', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ project: state.project, base_rev: state.project.rev, updated_by: 'browser' }),
-        });
-        let j = {};
-        try { j = await res.json(); } catch {}
-        if (res.status === 409) {
-          const serverRev = j.project?.rev ?? j.rev ?? 'newer';
-          showToast(`Save conflict (rev ${serverRev}) — local edits kept; reload to sync`);
-          notify('conflict');
-          return;
+  let lastSyncedSig = null;
+  function projectNonMarkerSig(p) {
+    if (!p) return '';
+    try {
+      const c = { ...p, rev: 0, updated_by: '', updated_at: '', markers: undefined };
+      return JSON.stringify(c);
+    } catch { return ''; }
+  }
+
+  async function saveProjectNow(allowRetry = true) {
+    const targetProj = state.project;
+    if (!targetProj) return true;
+    try {
+      const payload = {
+        project: targetProj,
+        base_rev: targetProj.rev,
+        updated_by: 'browser',
+      };
+      if (targetProj.id) payload.project_id = targetProj.id;
+      const res = await fetch('/api/project', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      let j = {};
+      try { j = await res.json(); } catch {}
+      if (res.status === 409 && allowRetry && j.project && Number.isFinite(Number(j.current_rev ?? j.project.rev)) && state.project === targetProj) {
+        // Only auto-rebase when the server delta is strictly markers; never silently overwrite non-marker edits!
+        const srvSig = projectNonMarkerSig(j.project);
+        const canAutoMerge = lastSyncedSig !== null && srvSig === lastSyncedSig;
+        if (canAutoMerge) {
+          const srvRev = Number(j.current_rev ?? j.project.rev);
+          targetProj.rev = srvRev;
+          const localIds = new Set((targetProj.markers || []).map(m => m.id));
+          let added = false;
+          for (const sm of (j.project.markers || [])) {
+            if (sm?.id && !localIds.has(sm.id)) {
+              if (!Array.isArray(targetProj.markers)) targetProj.markers = [];
+              targetProj.markers.push(sm);
+              added = true;
+            }
+          }
+          if (added) {
+            targetProj.markers.sort((a, b) => (a.t || 0) - (b.t || 0));
+            notify('edit');
+          }
+          return await saveProjectNow(false);
         }
-        if (j.ok) {
-          state.project.rev = j.rev;
+      }
+      if (res.status === 409) {
+        const serverRev = j.project?.rev ?? j.rev ?? 'newer';
+        showToast(`Save conflict (server rev ${serverRev}) — reload or click Save`);
+        notify('conflict');
+        return false;
+      }
+      if (j.ok) {
+        if (state.project === targetProj) {
+          targetProj.rev = j.rev;
+          lastSyncedSig = projectNonMarkerSig(targetProj);
           state.savedAt = stampNow();
           notify('saved');
-        } else if (!res.ok) {
-          showToast(`Save failed (HTTP ${res.status})`);
         }
-      } catch (err) {
-        showToast('Save failed: ' + err.message);
+        return true;
       }
+      if (!res.ok) showToast(`Save failed (HTTP ${res.status})`);
+      return false;
+    } catch (err) {
+      showToast('Save failed: ' + err.message);
+      return false;
+    }
+  }
+
+  let inFlightSave = null;
+  let pendingSaveAfter = false;
+  function startSaveChain() {
+    if (inFlightSave) { pendingSaveAfter = true; return inFlightSave; }
+    pendingSaveAfter = false;
+    inFlightSave = saveProjectNow().then(ok => {
+      if (!ok) pendingSaveAfter = false;
+      return ok;
+    }).finally(() => {
+      inFlightSave = null;
+      if (pendingSaveAfter) {
+        pendingSaveAfter = false;
+        startSaveChain();
+      }
+    });
+    return inFlightSave;
+  }
+
+  function scheduleSave() {
+    if (state.dirtyTimer) clearTimeout(state.dirtyTimer);
+    state.dirtyTimer = setTimeout(() => {
+      state.dirtyTimer = null;
+      startSaveChain();
     }, 180);
+  }
+
+  async function flushSave() {
+    if (state.dirtyTimer) {
+      clearTimeout(state.dirtyTimer);
+      state.dirtyTimer = null;
+      startSaveChain();
+    }
+    while (inFlightSave) {
+      const ok = await inFlightSave;
+      if (!ok) return false;
+    }
+    return true;
   }
 
   function undo() {
@@ -276,6 +372,11 @@ window.EditorState = (() => {
       const en = (Number(sc.tl_start) || 0) + (Number(sc.dur) || 0);
       if (en > maxEnd) maxEnd = en;
     }
+    for (const vc of (p.vo_clips || [])) {
+      hasAnyClip = true;
+      const en = (Number(vc.tl_start) || 0) + (Number(vc.dur) || 0);
+      if (en > maxEnd) maxEnd = en;
+    }
     if (!hasAnyClip) return 0;
     return Math.max(voBase, maxEnd, 10);
   }
@@ -336,6 +437,7 @@ window.EditorState = (() => {
     for (const g of (p.graphics || [])) if (!state.lockedLanes.has(g.lane || 'ov_graphics')) { pts.add(round2(g.start)); pts.add(round2(g.end)); }
     for (const mc of (p.music_clips || [])) if (!state.lockedLanes.has(mc.lane || 'aud_1')) { pts.add(round2(mc.tl_start)); pts.add(round2(mc.tl_start + mc.dur)); }
     for (const sc of (p.sfx_clips || [])) if (!state.lockedLanes.has(sc.lane || 'aud_2')) { pts.add(round2(sc.tl_start)); pts.add(round2(sc.tl_start + sc.dur)); }
+    for (const vc of (p.vo_clips || [])) if (!state.lockedLanes.has(vc.lane || 'vo')) { pts.add(round2(vc.tl_start)); pts.add(round2(vc.tl_start + vc.dur)); }
     return [...pts].sort((a, b) => a - b);
   }
   function getSnapTargets(excludeId = null) {
@@ -357,6 +459,7 @@ window.EditorState = (() => {
     for (const g of (p.graphics || [])) if (g.id !== excludeId && !state.lockedLanes.has(g.lane || 'ov_graphics')) { out.push({ t: round2(g.start), prio: 4, kind: 'clip' }, { t: round2(g.end), prio: 4, kind: 'clip' }); }
     for (const mc of (p.music_clips || [])) if (mc.id !== excludeId) { out.push({ t: round2(mc.tl_start), prio: 4, kind: 'clip' }, { t: round2(mc.tl_start + mc.dur), prio: 4, kind: 'clip' }); }
     for (const sc of (p.sfx_clips || [])) if (sc.id !== excludeId) { out.push({ t: round2(sc.tl_start), prio: 4, kind: 'clip' }, { t: round2(sc.tl_start + sc.dur), prio: 4, kind: 'clip' }); }
+    for (const vc of (p.vo_clips || [])) if (vc.id !== excludeId) { out.push({ t: round2(vc.tl_start), prio: 4, kind: 'clip' }, { t: round2(vc.tl_start + vc.dur), prio: 4, kind: 'clip' }); }
     for (const mk of (p.markers || [])) out.push({ t: round2(mk.t), prio: 3, kind: 'marker' });
     if (Array.isArray(p.beat_markers)) {
       for (const bm of p.beat_markers) {
@@ -491,6 +594,14 @@ window.EditorState = (() => {
     toastTimer = setTimeout(() => { el.style.display = 'none'; }, 2200);
   }
 
+  function getCachedClipDuration(src) {
+    if (!src) return 0;
+    for (const [k, v] of clipWaveCache.entries()) {
+      if (k.startsWith(`${src}|`) && Number(v?.duration) > 0) return Number(v.duration);
+    }
+    return 0;
+  }
+
   async function fetchClipWave(src, bins = 140) {
     const key = `${src}|${bins}`;
     if (clipWaveCache.has(key)) return clipWaveCache.get(key);
@@ -543,7 +654,18 @@ window.EditorState = (() => {
     } catch {}
   }
 
-  const ARR_KEYS = { shot: 'shots', pip: 'pip_windows', insert: 'inserts', music: 'music_clips', sfx: 'sfx_clips', text: 'texts', graphic: 'graphics', marker: 'markers' };
+  const ARR_KEYS = { shot: 'shots', pip: 'pip_windows', insert: 'inserts', vo: 'vo_clips', music: 'music_clips', sfx: 'sfx_clips', text: 'texts', graphic: 'graphics', marker: 'markers' };
+
+  function voClipAt(t) {
+    const arr = state.project?.vo_clips;
+    if (!Array.isArray(arr) || !arr.length) return null;
+    for (const c of arr) {
+      if (c.disabled) continue;
+      const st = Number(c.tl_start || 0), dur = Number(c.dur || 0);
+      if (t >= st && t < st + dur) return c;
+    }
+    return null;
+  }
 
   function getClipRecord(type, id) {
     const k = ARR_KEYS[type];
@@ -565,7 +687,7 @@ window.EditorState = (() => {
     if (type === 'insert') return { start: round2(item.vo_at || 0), end: round2((item.vo_at || 0) + (item.dur || 0)) };
     if (type === 'text') return { start: round2(item.start || 0), end: round2(item.end || 0) };
     if (type === 'graphic') return { start: round2(Number(item.start || 0)), end: round2(Number(item.end || 0)) };
-    if (type === 'music' || type === 'sfx') return { start: round2(item.tl_start || 0), end: round2((item.tl_start || 0) + (item.dur || 0)) };
+    if (type === 'vo' || type === 'music' || type === 'sfx') return { start: round2(item.tl_start || 0), end: round2((item.tl_start || 0) + (item.dur || 0)) };
     if (type === 'marker') return { start: round2(item.t || 0), end: round2(item.t || 0) };
     return { start: 0, end: 0 };
   }
@@ -576,6 +698,7 @@ window.EditorState = (() => {
 
   function getClipLabel(type, item) {
     if (!item) return type;
+    if (type === 'vo') return item.note || 'Voiceover';
     if (type === 'text') return (item.text || 'Text').slice(0, 28);
     if (type === 'graphic') return (item.text || item.preset || item.name || item.preset_id || 'Graphic').slice(0, 28);
     if (type === 'shot' && item.kind === 'adjustment') return item.name || 'Adjustment Layer';
@@ -778,16 +901,65 @@ window.EditorState = (() => {
     ease_out: { label: 'Out' },
     smooth:   { label: 'Smooth' },
     hold:     { label: 'Hold' },
+    custom:   { label: 'Custom' },
   };
 
-  function applyKfEase(u, ease = 'ease') {
+  // OpenCut cubic-bezier presets (matches opencut-classic graph-editor/easing-presets.ts)
+  const BEZIER_PRESETS = [
+    { id: 'smooth',      label: 'Smooth',   value: [0.25, 0.1, 0.25, 1] },
+    { id: 'ease-out',    label: 'Ease out', value: [0, 0, 0.2, 1] },
+    { id: 'ease-in',     label: 'Ease in',  value: [0.8, 0, 1, 1] },
+    { id: 'ease-in-out', label: 'In out',   value: [0.4, 0, 0.2, 1] },
+    { id: 'pop',         label: 'Pop',      value: [0.175, 0.885, 0.32, 1.275] },
+    { id: 'linear',      label: 'Linear',   value: [0, 0, 1, 1] },
+  ];
+
+  function _bezierCoord(t, p1, p2) {
+    const mt = 1 - t;
+    return 3 * mt * mt * t * p1 + 3 * mt * t * t * p2 + t * t * t;
+  }
+
+  function _bezierDeriv(t, p1, p2) {
+    const mt = 1 - t;
+    return 3 * mt * mt * p1 + 6 * mt * t * (p2 - p1) + 3 * t * t * (1 - p2);
+  }
+
+  function solveCubicBezier(u, x1, y1, x2, y2) {
+    if (u <= 0) return 0;
+    if (u >= 1) return 1;
+    let t = u;
+    for (let i = 0; i < 6; i++) {
+      const err = _bezierCoord(t, x1, x2) - u;
+      if (Math.abs(err) < 1e-4) return _bezierCoord(t, y1, y2);
+      const d = _bezierDeriv(t, x1, x2);
+      if (Math.abs(d) < 1e-5) break;
+      t = Math.max(0, Math.min(1, t - err / d));
+    }
+    let lo = 0, hi = 1;
+    t = u;
+    for (let i = 0; i < 12; i++) {
+      const err = _bezierCoord(t, x1, x2) - u;
+      if (Math.abs(err) < 1e-4) break;
+      if (err < 0) lo = t; else hi = t;
+      t = 0.5 * (lo + hi);
+    }
+    return _bezierCoord(t, y1, y2);
+  }
+
+  function applyKfEase(u, ease = 'ease', bezier = null) {
     const t = Math.max(0, Math.min(1, Number(u) || 0));
+    if ((ease === 'custom' || !ease) && Array.isArray(bezier) && bezier.length === 4) {
+      return solveCubicBezier(t, bezier[0], bezier[1], bezier[2], bezier[3]);
+    }
     switch (String(ease || 'ease').toLowerCase()) {
       case 'linear':   return t;
       case 'ease_in':  return t * t * t;
       case 'ease_out': return 1 - Math.pow(1 - t, 3);
       case 'smooth':   return t * t * t * (t * (t * 6 - 15) + 10); // smootherstep
       case 'hold':     return t >= 1 ? 1 : 0;
+      case 'custom':   return Array.isArray(bezier) && bezier.length === 4
+        ? solveCubicBezier(t, bezier[0], bezier[1], bezier[2], bezier[3])
+        : (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
       case 'ease':
       default:         return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
     }
@@ -808,7 +980,7 @@ window.EditorState = (() => {
     return Number(kf?.v ?? kf?.val ?? kf?.value ?? 0);
   }
 
-  function _evalKfTrack(kfs, t, fallback, defaultEase = 'ease') {
+  function _evalKfTrack(kfs, t, fallback, defaultEase = 'ease', defaultBezier = null) {
     if (!Array.isArray(kfs) || !kfs.length) return fallback;
     const sorted = [...kfs].sort((a, b) => a.t - b.t);
     if (t <= sorted[0].t) return _kfVal(sorted[0]);
@@ -817,7 +989,7 @@ window.EditorState = (() => {
       const a = sorted[i], b = sorted[i + 1];
       if (t >= a.t && t <= b.t) {
         const rawFrac = (t - a.t) / Math.max(1e-5, b.t - a.t);
-        const eased = applyKfEase(rawFrac, a.ease || defaultEase);
+        const eased = applyKfEase(rawFrac, a.ease || defaultEase, a.bezier || defaultBezier);
         return _kfVal(a) + eased * (_kfVal(b) - _kfVal(a));
       }
     }
@@ -841,13 +1013,14 @@ window.EditorState = (() => {
       : null;
     if (!kfMap) return statics;
     const defEase = clip.kf_ease || 'ease';
+    const defBez = Array.isArray(clip.kf_bezier) && clip.kf_bezier.length === 4 ? clip.kf_bezier : null;
     return {
-      scale_x: _evalKfTrack(kfMap.scale_x, t, statics.scale_x, defEase),
-      scale_y: _evalKfTrack(kfMap.scale_y, t, statics.scale_y, defEase),
-      pos_x: _evalKfTrack(kfMap.pos_x, t, statics.pos_x, defEase),
-      pos_y: _evalKfTrack(kfMap.pos_y, t, statics.pos_y, defEase),
-      rotate_deg: _evalKfTrack(kfMap.rotate_deg, t, statics.rotate_deg, defEase),
-      opacity: _evalKfTrack(kfMap.opacity, t, statics.opacity, defEase),
+      scale_x: _evalKfTrack(kfMap.scale_x, t, statics.scale_x, defEase, defBez),
+      scale_y: _evalKfTrack(kfMap.scale_y, t, statics.scale_y, defEase, defBez),
+      pos_x: _evalKfTrack(kfMap.pos_x, t, statics.pos_x, defEase, defBez),
+      pos_y: _evalKfTrack(kfMap.pos_y, t, statics.pos_y, defEase, defBez),
+      rotate_deg: _evalKfTrack(kfMap.rotate_deg, t, statics.rotate_deg, defEase, defBez),
+      opacity: _evalKfTrack(kfMap.opacity, t, statics.opacity, defEase, defBez),
     };
   }
 
@@ -946,21 +1119,78 @@ window.EditorState = (() => {
       const clip = (p[arrKey] || []).find(x => x.id === clipId);
       if (!clip) return;
       clip.kf_ease = norm;
+      const preset = BEZIER_PRESETS.find(bp => bp.id === norm || (norm === 'ease_in' && bp.id === 'ease-in') || (norm === 'ease_out' && bp.id === 'ease-out') || (norm === 'ease' && bp.id === 'ease-in-out'));
+      if (preset) clip.kf_bezier = [...preset.value];
     }, 'edit');
     showToast(`Keyframe ease: ${KF_EASINGS[norm].label}`);
   }
 
+  function setClipKeyframeBezier(clipId, type, bezier, label = null) {
+    const arrKey = ARR_KEYS[type];
+    if (!arrKey || !clipId || !Array.isArray(bezier) || bezier.length !== 4) return;
+    const vals = bezier.map((v, i) => i % 2 === 0 ? Math.max(0, Math.min(1, Number(v) || 0)) : Math.max(-0.5, Math.min(1.5, Number(v) || 0)));
+    mutate(p => {
+      const clip = (p[arrKey] || []).find(x => x.id === clipId);
+      if (!clip) return;
+      clip.kf_ease = 'custom';
+      clip.kf_bezier = vals.map(v => Math.round(v * 1000) / 1000);
+    }, 'edit');
+    if (label) showToast(`Curve: ${label}`);
+  }
+
+  function deleteClipKeyframeAt(clipId, type, localT, prop = null) {
+    const arrKey = ARR_KEYS[type];
+    if (!arrKey || !clipId) return 0;
+    const rt = round2(Number(localT) || 0);
+    let removed = 0;
+    mutate(p => {
+      const clip = (p[arrKey] || []).find(x => x.id === clipId);
+      if (!clip?.keyframes || typeof clip.keyframes !== 'object' || Array.isArray(clip.keyframes)) return;
+      const keys = prop ? [prop] : Object.keys(clip.keyframes);
+      for (const k of keys) {
+        const arr = clip.keyframes[k];
+        if (!Array.isArray(arr)) { delete clip.keyframes[k]; continue; }
+        const next = arr.filter(kf => {
+          const hit = kf && Number.isFinite(Number(kf.t)) && Math.abs(round2(Number(kf.t)) - rt) <= 0.04;
+          if (hit) removed++;
+          return !hit;
+        });
+        if (next.length) clip.keyframes[k] = next;
+        else delete clip.keyframes[k];
+      }
+      if (!Object.keys(clip.keyframes).length) {
+        delete clip.keyframes;
+        delete clip.kf_ease;
+      }
+    }, 'edit');
+    if (removed) showToast(`Deleted keyframe @ ${rt.toFixed(2)}s`);
+    return removed;
+  }
+
+  function clearClipKeyframes(clipId, type) {
+    const arrKey = ARR_KEYS[type];
+    if (!arrKey || !clipId) return;
+    mutate(p => {
+      const clip = (p[arrKey] || []).find(x => x.id === clipId);
+      if (!clip) return;
+      delete clip.keyframes;
+      delete clip.kf_ease;
+    }, 'edit');
+    showToast('Cleared all keyframes');
+  }
+
   return {
-    state, subscribe, notify, mutate, undo, redo, loadProject, loadMetaLists, fetchClipWave,
-    FILTER_PRESETS, EFFECT_PRESETS, TRANSITION_PRESETS, ANIM_PRESETS, KF_EASINGS,
-    applyKfEase, evalFadeGain, setClipKeyframeEase,
+    state, subscribe, notify, mutate, undo, redo, flushSave, saveNow: () => startSaveChain(), loadProject, loadMetaLists, fetchClipWave, getCachedClipDuration,
+    hasPendingSave: () => !!(state.dirtyTimer || inFlightSave),
+    FILTER_PRESETS, EFFECT_PRESETS, TRANSITION_PRESETS, ANIM_PRESETS, KF_EASINGS, BEZIER_PRESETS,
+    applyKfEase, solveCubicBezier, evalFadeGain, setClipKeyframeEase, setClipKeyframeBezier, deleteClipKeyframeAt, clearClipKeyframes,
     evalClipProps, toggleClipKeyframe, jumpClipKeyframe, resetClipTransform,
     acquireDragLease, releaseDragLease, getCutPoints,
     fmtSmpte, getTrackLockState, cycleTrackLock,
     getClipRecord, getClipTimeSpan, getClipLabel, isSelected, setSelection, selectSingle, toggleSelection, clearSelection,
     buildTargetsFromSelection, isClipTargetedByNote, getUsedMediaSrcs, getGroupForClip, formatAiContext,
-    getOverlayLanes, getAudioLanes, addCustomLane, pruneEmptyCustomLane, ensureClipLanes, defaultLaneFor,
-    totalDuration, voToRaw, getShotBoundaries, snapTime, shotAt, shotUnderAt, pipAt,
+    getOverlayLanes, getAudioLanes, isAudioLaneMuted, addCustomLane, pruneEmptyCustomLane, ensureClipLanes, defaultLaneFor,
+    totalDuration, voToRaw, voClipAt, getShotBoundaries, snapTime, shotAt, shotUnderAt, pipAt,
     isVoCutAt, evalTrackEnvDb, round2, fmtTime, fmtTcShort, dbToLin, showToast,
   };
 })();

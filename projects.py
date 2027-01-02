@@ -142,7 +142,7 @@ def scan_library():
             for f in sorted(mood_dir.iterdir()):
                 if f.is_file() and f.suffix.lower() in (".mp3", ".m4a", ".wav", ".ogg", ".flac"):
                     lib["music"].append({"src": str(f), "name": f.stem, "mood": mood_dir.name, "kind": "music"})
-    # SFX (EDIT-LIBRARY/SFX + pack/assets/sfx)
+    # SFX (EDIT-LIBRARY/SFX preserving real subfolders + pack/assets/sfx)
     seen = set()
     for sfx_root, grp in [(EDIT_LIBRARY / "SFX", "Library"), (PACK_SFX, "SFX Pack")]:
         if not sfx_root.exists():
@@ -150,9 +150,12 @@ def scan_library():
         for f in sorted(sfx_root.rglob("*")):
             if f.is_file() and f.suffix.lower() in (".wav", ".mp3", ".m4a", ".ogg"):
                 key = f.name.lower()
-                if key in seen: continue
+                if key in seen:
+                    continue
                 seen.add(key)
-                lib["sfx"].append({"src": str(f), "name": f.stem, "group": grp, "kind": "sfx"})
+                rel_parts = f.parent.relative_to(sfx_root).parts
+                real_grp = rel_parts[0] if rel_parts else grp
+                lib["sfx"].append({"src": str(f), "name": f.stem, "group": real_grp, "kind": "sfx"})
     # Memes
     meme_root = EDIT_LIBRARY / "MEMES"
     if meme_root.exists():
@@ -166,7 +169,7 @@ def default_mixer_tracks():
         "vo": {"id": "vo", "label": "Voiceover", "gain_db": 0.0, "pan": 0.0, "mute": False, "solo": False, "eq": {"low_db": 0.0, "mid_db": 0.0, "high_db": 0.0}, "duck": {"enabled": False, "source": "vo", "amount_db": 0.0, "threshold_db": -34.0}, "keyframes": []},
         "game_bed": {"id": "game_bed", "label": "Game Audio", "gain_db": -28.0, "pan": 0.0, "mute": False, "solo": False, "eq": {"low_db": 0.0, "mid_db": 0.0, "high_db": -2.0}, "duck": {"enabled": False, "source": "vo", "amount_db": -6.0, "threshold_db": -34.0}, "keyframes": []},
         "cutins": {"id": "cutins", "label": "Cut-Ins", "gain_db": -2.5, "pan": 0.0, "mute": False, "solo": False, "eq": {"low_db": 0.0, "mid_db": 0.0, "high_db": 0.0}, "duck": {"enabled": False, "source": "vo", "amount_db": 0.0, "threshold_db": -34.0}, "keyframes": []},
-        "music": {"id": "music", "label": "Music", "gain_db": -22.0, "pan": 0.0, "mute": False, "solo": False, "eq": {"low_db": 0.0, "mid_db": -3.0, "high_db": -2.0}, "duck": {"enabled": True, "source": "vo", "amount_db": -8.0, "threshold_db": -34.0}, "keyframes": []},
+        "music": {"id": "music", "label": "Music", "gain_db": -22.0, "pan": 0.0, "mute": False, "solo": False, "eq": {"low_db": 0.0, "mid_db": -3.0, "high_db": -2.0}, "duck": {"enabled": False, "source": "vo", "amount_db": -8.0, "threshold_db": -34.0}, "keyframes": []},
         "sfx": {"id": "sfx", "label": "SFX", "gain_db": -6.0, "pan": 0.0, "mute": False, "solo": False, "eq": {"low_db": 0.0, "mid_db": 0.0, "high_db": 0.0}, "duck": {"enabled": False, "source": "vo", "amount_db": 0.0, "threshold_db": -34.0}, "keyframes": []},
     }
 
